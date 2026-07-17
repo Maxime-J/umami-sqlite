@@ -1,0 +1,12 @@
+diff --git a/src/app/api/send/route.ts b/src/app/api/send/route.ts
+index b82765ae..82765aee 100644
+--- a/src/app/api/send/route.ts
++++ b/src/app/api/send/route.ts
+@@ -160,6 +160,7 @@ export async function POST(request: Request) {
+         region,
+         city,
+         distinctId: id,
++        distinct_id: id,
+         createdAt,
+       });
+     }
