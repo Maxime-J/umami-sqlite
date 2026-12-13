@@ -1,78 +1,62 @@
 diff --git a/Dockerfile b/Dockerfile
-index ac9fd8de..107fa166 100644
+index e6c6ecea..1b770263 100644
 --- a/Dockerfile
 +++ b/Dockerfile
-@@ -1,12 +1,20 @@
--ARG NODE_IMAGE_VERSION="22-alpine"
+@@ -1,15 +1,16 @@
+-ARG NODE_IMAGE_VERSION="22.23.5-alpine"
 +ARG NODE_IMAGE_VERSION="26-alpine"
+ ARG PNPM_VERSION="12.3.4"
+ # Keep in sync with the prisma/@prisma/* versions in package.json
+-ARG PRISMA_VERSION="7.10.0"
++ARG PRISMA_VERSION="7.10.1"
  
  # Install dependencies only when needed
  FROM node:${NODE_IMAGE_VERSION} AS deps
+ ARG PNPM_VERSION
+ 
  # Check https://github.com/nodejs/docker-node/tree/b4117f9333da4138b03a546ec926ef50a31506c3#nodealpine to understand why libc6-compat might be needed.
 -RUN apk add --no-cache libc6-compat
 +RUN apk add --no-cache libc6-compat cmake make g++
  WORKDIR /app
 +COPY db ./db
- COPY package.json pnpm-lock.yaml ./
--RUN npm install -g pnpm
-+RUN npm install -g pnpm@11.1.1
-+
-+RUN cat > pnpm-workspace.yaml << EOF
-+strictDepBuilds: false
-+patchedDependencies:
-+  prisma-adapter-sqlite: db/sqlite/prisma-adapter-sqlite.patch
-+EOF
-+
- RUN pnpm install --frozen-lockfile
+ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+ # Workspace packages (@umami/api-client, @umami/mcp) must be present for a frozen install.
+ COPY packages/api-client/package.json ./packages/api-client/
+@@ -32,12 +33,15 @@ COPY --from=deps /app/packages/api-client/node_modules ./packages/api-client/nod
+ COPY --from=deps /app/packages/mcp/node_modules ./packages/mcp/node_modules
+ COPY . .
+ COPY docker/proxy.ts ./src
++# Dependencies were installed in the deps stage, don't let pnpm reinstall them
++# (that would rerun the SQLite extension build, which needs a compiler)
++RUN printf 'verifyDepsBeforeRun: false\n' >> pnpm-workspace.yaml
  
- # Rebuild the source code only when needed
-@@ -20,7 +28,7 @@ ARG BASE_PATH
+ ARG BASE_PATH
  
  ENV BASE_PATH=$BASE_PATH
  ENV NEXT_TELEMETRY_DISABLED=1
 -ENV DATABASE_URL="postgresql://user:pass@localhost:5432/dummy"
 +ENV DATABASE_URL="file:/db/dummy.db"
  
- RUN npm run build-docker
- 
-@@ -28,7 +36,7 @@ RUN npm run build-docker
- FROM node:${NODE_IMAGE_VERSION} AS runner
- WORKDIR /app
- 
--ARG PRISMA_VERSION="7.3.0"
-+ARG PRISMA_VERSION="7.8.0"
- ARG NODE_OPTIONS
- 
- ENV NODE_ENV=production
-@@ -39,14 +47,24 @@ RUN addgroup --system --gid 1001 nodejs
- RUN adduser --system --uid 1001 nextjs
- RUN set -x \
-     && apk add --no-cache curl \
--    && npm install -g pnpm
-+    && npm install -g pnpm@11.1.1
-+
-+RUN echo {} > package.json
-+
-+RUN cat > pnpm-workspace.yaml << EOF
-+allowBuilds:
-+  '@prisma/engines': true
-+  prisma: false
-+verifyDepsBeforeRun: false
-+EOF
- 
- # Script dependencies
--RUN pnpm --allow-build='@prisma/engines' add npm-run-all dotenv chalk semver \
-+RUN pnpm add npm-run-all dotenv chalk semver \
+ ARG SKIP_BUILD_GEO
+ ENV SKIP_BUILD_GEO=$SKIP_BUILD_GEO
+@@ -78,7 +82,7 @@ RUN printf "allowBuilds:\n  '@prisma/engines': true\n  prisma: false\nverifyDeps
+ RUN pnpm add npm-run-all dotenv chalk semver \
      prisma@${PRISMA_VERSION} \
      @prisma/client@${PRISMA_VERSION} \
 -    @prisma/adapter-pg@${PRISMA_VERSION}
 +    prisma-adapter-sqlite@1.0.0
  
+ # Assert the @prisma/engines postinstall actually downloaded the engine
+ # binaries. If pnpm blocked the build script (e.g. allowBuilds not honored by
+@@ -87,6 +91,7 @@ RUN pnpm add npm-run-all dotenv chalk semver \
+ RUN ls node_modules/.pnpm/@prisma+engines@${PRISMA_VERSION}/node_modules/@prisma/engines/*engine* \
+     || (echo "ERROR: Prisma engine binaries missing - @prisma/engines postinstall was blocked" && exit 1)
+ 
 +COPY --from=deps /app/db ./db
  COPY --from=builder --chown=nextjs:nodejs /app/public ./public
  COPY --from=builder /app/prisma ./prisma
  COPY --from=builder /app/prisma.config.ts ./prisma.config.ts
-@@ -58,6 +76,9 @@ COPY --from=builder /app/generated ./generated
+@@ -98,6 +103,9 @@ COPY --from=builder /app/generated ./generated
  COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
  COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
  

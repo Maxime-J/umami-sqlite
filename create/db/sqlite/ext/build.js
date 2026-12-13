@@ -16,5 +16,5 @@ try {
   cmake(['-B', 'build', '-DCMAKE_BUILD_TYPE=Release']);
   cmake(['--build', 'build', '--config', 'Release']);
 } finally {
-  rmSync(join(dirname, 'build'), { recursive: true });
+  rmSync(join(dirname, 'build'), { recursive: true, force: true });
 }
