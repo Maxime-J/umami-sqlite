@@ -1,18 +1,18 @@
 diff --git a/scripts/check-db.js b/scripts/check-db.js
-index 8c806cd8..e0fcd4c5 100644
+index 434a52b6..2bad9ac0 100644
 --- a/scripts/check-db.js
 +++ b/scripts/check-db.js
-@@ -1,24 +1,19 @@
+@@ -1,24 +1,18 @@
  /* eslint-disable no-console */
  import 'dotenv/config';
  import { execSync } from 'node:child_process';
 -import { PrismaPg } from '@prisma/adapter-pg';
 +import { PrismaSqlite } from 'prisma-adapter-sqlite';
  import chalk from 'chalk';
- import semver from 'semver';
  import { PrismaClient } from '../generated/prisma/client.js';
  
 -const MIN_VERSION = '9.4.0';
+-const MIN_VERSION_NUM = 90400;
 -
  if (process.env.SKIP_DB_CHECK) {
    console.log('Skipping database check.');
@@ -30,15 +30,19 @@ index 8c806cd8..e0fcd4c5 100644
  
  const prisma = new PrismaClient({ adapter });
  
-@@ -52,19 +47,6 @@ async function checkConnection() {
+@@ -52,23 +46,6 @@ async function checkConnection() {
    }
  }
  
 -async function checkDatabaseVersion() {
--  const query = await prisma.$queryRaw`select version() as version`;
--  const version = semver.valid(semver.coerce(query[0].version));
+-  const query = await prisma.$queryRaw`select current_setting('server_version_num') as version_num`;
+-  const version = Number(query[0]?.version_num);
 -
--  if (semver.lt(version, MIN_VERSION)) {
+-  if (!Number.isFinite(version)) {
+-    throw new Error('Unable to determine database version.');
+-  }
+-
+-  if (version < MIN_VERSION_NUM) {
 -    throw new Error(
 -      `Database version is not compatible. Please upgrade to ${MIN_VERSION} or greater.`,
 -    );
@@ -49,8 +53,8 @@ index 8c806cd8..e0fcd4c5 100644
 -
  async function applyMigration() {
    if (!process.env.SKIP_DB_MIGRATION) {
-     console.log(execSync('prisma migrate deploy').toString());
-@@ -75,7 +57,7 @@ async function applyMigration() {
+     const directUrl = process.env.DIRECT_DATABASE_URL || process.env.DATABASE_URL;
+@@ -84,7 +61,7 @@ async function applyMigration() {
  
  (async () => {
    let err = false;
@@ -129,7 +133,7 @@ index 2357ca4d..68253105 100644
    return new PrismaClient({
      adapter,
 diff --git a/src/lib/db.ts b/src/lib/db.ts
-index 7b6e8368..699977d4 100644
+index 474c8aa8..23741736 100644
 --- a/src/lib/db.ts
 +++ b/src/lib/db.ts
 @@ -1,5 +1,5 @@
@@ -139,7 +143,7 @@ index 7b6e8368..699977d4 100644
  export const CLICKHOUSE = 'clickhouse';
  export const KAFKA = 'kafka';
  export const KAFKA_PRODUCER = 'kafka-producer';
-@@ -12,14 +12,20 @@ BigInt.prototype.toJSON = function () {
+@@ -12,18 +12,24 @@ export const KAFKA_PRODUCER = 'kafka-producer';
  export function getDatabaseType(url = process.env.DATABASE_URL) {
    const type = url?.split(':')[0];
  
@@ -152,6 +156,11 @@ index 7b6e8368..699977d4 100644
    return type;
  }
  
+ export function isRelationalOnly() {
+-  return !process.env.CLICKHOUSE_URL && getDatabaseType() === POSTGRESQL;
++  return getDatabaseType() === SQLITE;
+ }
+ 
  export async function runQuery(queries: any) {
 +  const db = getDatabaseType();
 +
@@ -162,7 +171,7 @@ index 7b6e8368..699977d4 100644
    if (process.env.CLICKHOUSE_URL) {
      if (queries[KAFKA]) {
        return queries[KAFKA]();
-@@ -27,12 +33,6 @@ export async function runQuery(queries: any) {
+@@ -31,12 +37,6 @@ export async function runQuery(queries: any) {
  
      return queries[CLICKHOUSE]();
    }
@@ -176,7 +185,7 @@ index 7b6e8368..699977d4 100644
  
  export function notImplemented() {
 diff --git a/src/lib/prisma.ts b/src/lib/prisma.ts
-index c3b6aaca..5c892b45 100644
+index 4d6047a0..830fcd0a 100644
 --- a/src/lib/prisma.ts
 +++ b/src/lib/prisma.ts
 @@ -1,6 +1,6 @@
@@ -186,14 +195,20 @@ index c3b6aaca..5c892b45 100644
  import debug from 'debug';
 +import { PrismaSqlite } from 'prisma-adapter-sqlite';
  import { PrismaClient } from '@/generated/prisma/client';
- import { DEFAULT_PAGE_SIZE, FILTER_COLUMNS, OPERATORS, SESSION_COLUMNS } from './constants';
- import { filtersObjectToArray } from './params';
-@@ -361,58 +361,28 @@ function transaction(input: any, options?: any) {
+ import {
+   DATA_TYPE,
+@@ -865,69 +865,32 @@ function transaction(input: any, options?: any) {
    return client.$transaction(input, options);
  }
  
--function getSchema() {
--  const connectionUrl = new URL(process.env.DATABASE_URL);
+-export function getSchema() {
+-  const databaseUrl = process.env.DATABASE_URL;
+-
+-  if (!databaseUrl) {
+-    throw new Error('DATABASE_URL is not set.');
+-  }
+-
+-  const connectionUrl = new URL(databaseUrl);
 -
 -  return connectionUrl.searchParams.get('schema');
 -}
@@ -202,8 +217,13 @@ index c3b6aaca..5c892b45 100644
    const url = process.env.DATABASE_URL;
 -  const replicaUrl = process.env.DATABASE_REPLICA_URL;
    const logQuery = process.env.LOG_QUERY;
--  const schema = getSchema();
  
+   if (!url) {
+     throw new Error('DATABASE_URL is not set.');
+   }
+ 
+-  const schema = getSchema();
+-
 -  const baseAdapter = new PrismaPg({ connectionString: url }, { schema });
 +  const adapter = new PrismaSqlite({
 +    url,

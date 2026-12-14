@@ -1,30 +1,65 @@
 diff --git a/src/lib/prisma.ts b/src/lib/prisma.ts
-index 5c892b45..82765aee 100644
+index 830fcd0a..5c5ed875 100644
 --- a/src/lib/prisma.ts
 +++ b/src/lib/prisma.ts
 @@ -1,4 +1,5 @@
  import { join } from 'node:path';
-+import { formatInTimeZone } from 'date-fns-tz';
++import { getTimezoneOffset } from 'date-fns-tz';
  import debug from 'debug';
  import { PrismaSqlite } from 'prisma-adapter-sqlite';
  import { PrismaClient } from '@/generated/prisma/client';
-@@ -20,55 +21,62 @@ const PRISMA_LOG_OPTIONS = {
+@@ -29,88 +30,54 @@ const PRISMA_LOG_OPTIONS = {
+   ],
  };
  
+-export interface RawQueryExecutor {
+-  $executeRawUnsafe: (query: string, ...params: any[]) => unknown;
+-  $queryRawUnsafe: (query: string, ...params: any[]) => unknown;
+-}
+-
+-export interface RawQueryClient extends RawQueryExecutor {
+-  $primary?: () => unknown;
+-  $replica?: () => unknown;
+-}
+-
+-function isRawQueryExecutor(value: unknown): value is RawQueryExecutor {
+-  return (
+-    !!value &&
+-    typeof value === 'object' &&
+-    '$executeRawUnsafe' in value &&
+-    '$queryRawUnsafe' in value
+-  );
+-}
+-
+-export function getRawQueryClient(
+-  client: RawQueryClient,
+-  {
+-    useReplica = false,
+-    write = false,
+-  }: {
+-    useReplica?: boolean;
+-    write?: boolean;
+-  } = {},
+-) {
+-  if (write) {
+-    const primary = typeof client.$primary === 'function' ? client.$primary() : null;
+-    return isRawQueryExecutor(primary) ? primary : client;
+-  }
+-
+-  if (useReplica && typeof client.$replica === 'function') {
+-    const replica = client.$replica();
+-
+-    if (isRawQueryExecutor(replica)) {
+-      return replica;
+-    }
+-  }
+-
+-  return client;
+-}
+-
+ // Always Z-suffixed so JS parses the already-shifted local value as an unambiguous
+ // instant instead of re-interpreting it in the runtime's own timezone.
  const DATE_FORMATS = {
--  minute: 'YYYY-MM-DD HH24:MI:00',
--  hour: 'YYYY-MM-DD HH24:00:00',
--  day: 'YYYY-MM-DD HH24:00:00',
--  month: 'YYYY-MM-01 HH24:00:00',
--  year: 'YYYY-01-01 HH24:00:00',
-+  minute: '%Y-%m-%d %H:%M:00',
-+  hour: '%Y-%m-%d %H:00:00',
-+  day: '%Y-%m-%d 00:00:00',
-+  month: '%Y-%m-01 00:00:00',
-+  year: '%Y-01-01 00:00:00',
- };
- 
- const DATE_FORMATS_UTC = {
 -  minute: 'YYYY-MM-DD"T"HH24:MI:00"Z"',
 -  hour: 'YYYY-MM-DD"T"HH24:00:00"Z"',
 -  day: 'YYYY-MM-DD"T"HH24:00:00"Z"',
@@ -37,84 +72,116 @@ index 5c892b45..82765aee 100644
 +  year: '%Y-01-01T00:00:00Z',
  };
  
+ const DATE_STRING_FORMATS = {
+-  utc: 'YYYY-MM-DD"T"HH24:MI:SS"Z"',
+-  second: 'YYYY-MM-DD"T"HH24:MI:SS"Z"',
++  utc: '%Y-%m-%dT%H:%M:%SZ',
++  second: '%Y-%m-%dT%H:%M:%SZ',
+ };
+ 
+ function isUtcTimezone(timezone?: string) {
+   return timezone?.toLowerCase() === 'utc';
+ }
+ 
++// SQLite has no timezone support: shift by the zone's current UTC offset.
++function getTimezoneModifier(timezone?: string): string {
++  if (!timezone || isUtcTimezone(timezone)) {
++    return '';
++  }
++
++  const offset = Math.round(getTimezoneOffset(timezone) / 60000);
++
++  return Number.isFinite(offset) && offset !== 0 ? `, '${offset} minutes'` : '';
++}
++
  function getAddIntervalQuery(field: string, interval: string): string {
 -  return `${field} + interval '${interval}'`;
-+  return `strftime('%s', ${field} / 1000, 'unixepoch', '${interval}')`;
++  return `(unixepoch(${field} / 1000, 'unixepoch', '${interval.trim()}') * 1000)`;
  }
  
  function getDayDiffQuery(field1: string, field2: string): string {
 -  return `${field1}::date - ${field2}::date`;
-+  return `(unixepoch(${field1}) - unixepoch(${field2})) / 86400`;
++  return `((unixepoch(${field1}) - unixepoch(${field2})) / 86400)`;
  }
  
  function getCastColumnQuery(field: string, type: string): string {
 -  return `${field}::${type}`;
 +  return `CAST(${field} as ${type})`;
-+}
-+
-+function getIsoDateSQL(field: string): string {
-+  return `strftime('%Y-%m-%dT%H:%M:%SZ', ${field} / 1000, 'unixepoch')`;
  }
  
- function getDateSQL(field: string, unit: string, timezone?: string): string {
-   if (timezone && timezone !== 'utc') {
--    return `to_char(date_trunc('${unit}', ${field} at time zone '${timezone}'), '${DATE_FORMATS[unit]}')`;
-+    const tz = formatInTimeZone(new Date(), timezone, 'xxx').substring(0, 3);
-+    return `strftime('${DATE_FORMATS[unit]}', ${field} / 1000, 'unixepoch', '${tz} hours')`;
-   }
+-function getDateSQL(field: string, unit: string, timezone?: string): string {
+-  // Explicit `at time zone` even for UTC — `date_trunc` without one falls back to the
+-  // DB session's ambient TimeZone setting, which this app never pins.
+-  const tz = timezone && !isUtcTimezone(timezone) ? timezone : 'UTC';
++function getIsoDateSQL(field: string): string {
++  return `strftime('%Y-%m-%dT%H:%M:%SZ', ${field} / 1000, 'unixepoch')`;
++}
  
--  return `to_char(date_trunc('${unit}', ${field}), '${DATE_FORMATS_UTC[unit]}')`;
-+  return `strftime('${DATE_FORMATS_UTC[unit]}', ${field} / 1000, 'unixepoch')`;
+-  return `to_char(date_trunc('${unit}', ${field} at time zone '${tz}'), '${DATE_FORMATS[unit]}')`;
++function getDateSQL(field: string, unit: string, timezone?: string): string {
++  return `strftime('${DATE_FORMATS[unit]}', ${field} / 1000, 'unixepoch'${getTimezoneModifier(timezone)})`;
+ }
+ 
+ function getDateStringSQL(
+@@ -119,28 +86,25 @@ function getDateStringSQL(
+   timezone?: string,
+ ): string {
+   const isUtc = !timezone || isUtcTimezone(timezone);
+-  const tz = isUtc ? 'UTC' : timezone;
+   const format = isUtc ? DATE_STRING_FORMATS.utc : DATE_STRING_FORMATS[unit];
+ 
+-  return `to_char(${field} at time zone '${tz}', '${format}')`;
++  return `strftime('${format}', ${field} / 1000, 'unixepoch'${isUtc ? '' : getTimezoneModifier(timezone)})`;
  }
  
  function getDateWeeklySQL(field: string, timezone?: string) {
--  return `concat(extract(dow from (${field} at time zone '${timezone}')), ':', to_char((${field} at time zone '${timezone}'), 'HH24'))`;
-+  const tz = formatInTimeZone(new Date(), timezone, 'xxx').substring(0, 3);
-+  return `strftime('%w:%H', ${field} / 1000, 'unixepoch', '${tz} hours')`;
+-  const tz = timezone && !isUtcTimezone(timezone) ? timezone : 'UTC';
+-
+-  return `concat(extract(dow from (${field} at time zone '${tz}')), ':', to_char((${field} at time zone '${tz}'), 'HH24'))`;
++  return `strftime('%w:%H', ${field} / 1000, 'unixepoch'${getTimezoneModifier(timezone)})`;
  }
  
  export function getTimestampSQL(field: string) {
 -  return `floor(extract(epoch from ${field}))`;
-+  return `${field} / 1000`;
++  return `(${field} / 1000)`;
  }
  
  function getTimestampDiffSQL(field1: string, field2: string): string {
 -  return `floor(extract(epoch from (${field2} - ${field1})))`;
-+  return `(${field2} - ${field1}) / 1000`;
++  return `((${field2} - ${field1}) / 1000)`;
  }
  
-+
  function getSearchSQL(column: string, param: string = 'search'): string {
 -  return `and ${column} ilike {{${param}}}`;
 +  return `and ${column} like {{${param}}}`;
  }
  
  function mapFilter(
-@@ -89,17 +97,17 @@ function mapFilter(
- 
+@@ -162,17 +126,17 @@ function mapFilter(
+   // Negative operators read NULL as '' to match ClickHouse, which stores missing values as ''.
    switch (operator) {
      case OPERATORS.equals:
 -      return `${table}.${column} = ANY(${value})`;
 +      return `${table}.${column} in (${value})`;
      case OPERATORS.notEquals:
--      return `${table}.${column} != ALL(${value})`;
-+      return `${table}.${column} not in (${value})`;
+-      return `coalesce(${table}.${column}, '') != ALL(${value})`;
++      return `coalesce(${table}.${column}, '') not in (${value})`;
      case OPERATORS.contains:
 -      return `${table}.${column} ilike ${value}`;
 +      return `${table}.${column} like ${value}`;
      case OPERATORS.doesNotContain:
--      return `${table}.${column} not ilike ${value}`;
-+      return `${table}.${column} not like ${value}`;
+-      return `coalesce(${table}.${column}, '') not ilike ${value}`;
++      return `coalesce(${table}.${column}, '') not like ${value}`;
      case OPERATORS.regex:
 -      return `${table}.${column} ~* ${value}`;
 +      return `${table}.${column} regexp ${value}`;
      case OPERATORS.notRegex:
--      return `${table}.${column} !~* ${value}`;
-+      return `${table}.${column} not regexp ${value}`;
+-      return `coalesce(${table}.${column}, '') !~* ${value}`;
++      return `coalesce(${table}.${column}, '') not regexp ${value}`;
      default:
        return '';
    }
-@@ -131,7 +139,7 @@ function getFilterQuery(filters: Record<string, any>, options: QueryOptions = {}
+@@ -204,7 +168,7 @@ function getFilterQuery(filters: Record<string, any>, options: QueryOptions = {}
  
          if (name === 'referrer') {
            andClauses.push(
@@ -123,51 +190,555 @@ index 5c892b45..82765aee 100644
            );
          }
        }
-@@ -219,7 +227,7 @@ function getQueryParams(filters: Record<string, any>) {
-       if (([OPERATORS.contains, OPERATORS.doesNotContain] as Operator[]).includes(operator)) {
-         obj[key] = `%${value}%`;
-       } else if (([OPERATORS.equals, OPERATORS.notEquals] as Operator[]).includes(operator)) {
--        obj[key] = Array.isArray(value) ? value : [value];
-+        obj[key] = Array.isArray(value) ? value.join(',') : value;
-       } else {
-         obj[key] = value;
+@@ -389,15 +353,12 @@ function getPropertyFilterQuery(
+       case DATA_TYPE.date: {
+         if (!value) return;
+         params[valParam] = value;
+-        const dateCol =
+-          timezone && !isUtcTimezone(timezone)
+-            ? `(date_value at time zone {{timezone}})::date`
+-            : `(date_value at time zone 'utc')::date`;
++        const dateCol = `date(date_value / 1000, 'unixepoch'${getTimezoneModifier(timezone)})`;
+         const opMap: Record<string, string> = {
+-          [OPERATORS.before]: `${dateCol} < {{${valParam}::date}}`,
+-          [OPERATORS.after]: `${dateCol} > {{${valParam}::date}}`,
++          [OPERATORS.before]: `${dateCol} < date({{${valParam}}})`,
++          [OPERATORS.after]: `${dateCol} > date({{${valParam}}})`,
+         };
+-        condition = opMap[operator] ?? `${dateCol} = {{${valParam}::date}}`;
++        condition = opMap[operator] ?? `${dateCol} = date({{${valParam}}})`;
+         break;
        }
-@@ -259,11 +267,6 @@ async function rawQuery(sql: string, data: Record<string, any>, name?: string):
+       case DATA_TYPE.array: {
+@@ -407,12 +368,12 @@ function getPropertyFilterQuery(
+           operator === OPERATORS.contains
+             ? `exists (
+                 select 1
+-                from jsonb_array_elements_text(coalesce(string_value, '[]')::jsonb) as array_item(value)
++                from json_each(iif(json_valid(string_value), string_value, '[]')) as array_item
+                 where array_item.value = {{${valParam}}}
+               )`
+             : `not exists (
+                 select 1
+-                from jsonb_array_elements_text(coalesce(string_value, '[]')::jsonb) as array_item(value)
++                from json_each(iif(json_valid(string_value), string_value, '[]')) as array_item
+                 where array_item.value = {{${valParam}}}
+               )`;
+         break;
+@@ -426,22 +387,22 @@ function getPropertyFilterQuery(
+           params[valParam] = vals;
+           condition =
+             operator === OPERATORS.equals
+-              ? `${col} = ANY({{${valParam}}})`
+-              : `${col} != ALL({{${valParam}}})`;
++              ? `${col} in ({{${valParam}}})`
++              : `${col} not in ({{${valParam}}})`;
+         } else if (REGEX_OPERATORS.includes(operator)) {
+           if (!value) return;
+           params[valParam] = value;
+           condition =
+             operator === OPERATORS.regex
+-              ? `${col} ~* {{${valParam}}}`
+-              : `${col} !~* {{${valParam}}}`;
++              ? `${col} regexp {{${valParam}}}`
++              : `${col} not regexp {{${valParam}}}`;
+         } else {
+           if (!value) return;
+           params[valParam] = `%${value}%`;
+           condition =
+             operator === OPERATORS.contains
+-              ? `${col} ilike {{${valParam}}}`
+-              : `${col} not ilike {{${valParam}}}`;
++              ? `${col} like {{${valParam}}}`
++              : `${col} not like {{${valParam}}}`;
+         }
+         break;
+       }
+@@ -514,15 +475,12 @@ function getEventPropertyFilterQuery(
+       case DATA_TYPE.date: {
+         if (!value) return;
+         params[valParam] = value;
+-        const dateCol =
+-          timezone && !isUtcTimezone(timezone)
+-            ? `(date_value at time zone {{timezone}})::date`
+-            : `(date_value at time zone 'utc')::date`;
++        const dateCol = `date(date_value / 1000, 'unixepoch'${getTimezoneModifier(timezone)})`;
+         const opMap: Record<string, string> = {
+-          [OPERATORS.before]: `${dateCol} < {{${valParam}::date}}`,
+-          [OPERATORS.after]: `${dateCol} > {{${valParam}::date}}`,
++          [OPERATORS.before]: `${dateCol} < date({{${valParam}}})`,
++          [OPERATORS.after]: `${dateCol} > date({{${valParam}}})`,
+         };
+-        condition = opMap[operator] ?? `${dateCol} = {{${valParam}::date}}`;
++        condition = opMap[operator] ?? `${dateCol} = date({{${valParam}}})`;
+         break;
+       }
+       case DATA_TYPE.array: {
+@@ -532,12 +490,12 @@ function getEventPropertyFilterQuery(
+           operator === OPERATORS.contains
+             ? `exists (
+                 select 1
+-                from jsonb_array_elements_text(coalesce(string_value, '[]')::jsonb) as array_item(value)
++                from json_each(iif(json_valid(string_value), string_value, '[]')) as array_item
+                 where array_item.value = {{${valParam}}}
+               )`
+             : `not exists (
+                 select 1
+-                from jsonb_array_elements_text(coalesce(string_value, '[]')::jsonb) as array_item(value)
++                from json_each(iif(json_valid(string_value), string_value, '[]')) as array_item
+                 where array_item.value = {{${valParam}}}
+               )`;
+         break;
+@@ -553,31 +511,31 @@ function getEventPropertyFilterQuery(
+           params[valParam] = vals;
+           condition =
+             operator === OPERATORS.equals
+-              ? `${col} = ANY({{${valParam}}})`
+-              : `${col} != ALL({{${valParam}}})`;
++              ? `${col} in ({{${valParam}}})`
++              : `${col} not in ({{${valParam}}})`;
+         } else if (REGEX_OPERATORS.includes(operator)) {
+           if (!value) return;
+ 
+           params[valParam] = value;
+           condition =
+             operator === OPERATORS.regex
+-              ? `${col} ~* {{${valParam}}}`
+-              : `${col} !~* {{${valParam}}}`;
++              ? `${col} regexp {{${valParam}}}`
++              : `${col} not regexp {{${valParam}}}`;
+         } else {
+           if (!value) return;
+ 
+           params[valParam] = `%${value}%`;
+           condition =
+             operator === OPERATORS.contains
+-              ? `${col} ilike {{${valParam}}}`
+-              : `${col} not ilike {{${valParam}}}`;
++              ? `${col} like {{${valParam}}}`
++              : `${col} not like {{${valParam}}}`;
+         }
+         break;
+       }
+     }
+ 
+     clauses.push(
+-      `bool_or(data_key = {{${keyParam}}} and data_type = ${dataType} and ${condition})`,
++      `max(data_key = {{${keyParam}}} and data_type = ${dataType} and ${condition})`,
+     );
+   });
+ 
+@@ -640,15 +598,12 @@ function getSessionPropertyFilterQuery(
+       case DATA_TYPE.date: {
+         if (!value) return;
+         params[valParam] = value;
+-        const dateCol =
+-          timezone && !isUtcTimezone(timezone)
+-            ? `(date_value at time zone {{timezone}})::date`
+-            : `(date_value at time zone 'utc')::date`;
++        const dateCol = `date(date_value / 1000, 'unixepoch'${getTimezoneModifier(timezone)})`;
+         const opMap: Record<string, string> = {
+-          [OPERATORS.before]: `${dateCol} < {{${valParam}::date}}`,
+-          [OPERATORS.after]: `${dateCol} > {{${valParam}::date}}`,
++          [OPERATORS.before]: `${dateCol} < date({{${valParam}}})`,
++          [OPERATORS.after]: `${dateCol} > date({{${valParam}}})`,
+         };
+-        condition = opMap[operator] ?? `${dateCol} = {{${valParam}::date}}`;
++        condition = opMap[operator] ?? `${dateCol} = date({{${valParam}}})`;
+         break;
+       }
+       case DATA_TYPE.array: {
+@@ -658,12 +613,12 @@ function getSessionPropertyFilterQuery(
+           operator === OPERATORS.contains
+             ? `exists (
+                 select 1
+-                from jsonb_array_elements_text(coalesce(string_value, '[]')::jsonb) as array_item(value)
++                from json_each(iif(json_valid(string_value), string_value, '[]')) as array_item
+                 where array_item.value = {{${valParam}}}
+               )`
+             : `not exists (
+                 select 1
+-                from jsonb_array_elements_text(coalesce(string_value, '[]')::jsonb) as array_item(value)
++                from json_each(iif(json_valid(string_value), string_value, '[]')) as array_item
+                 where array_item.value = {{${valParam}}}
+               )`;
+         break;
+@@ -679,31 +634,31 @@ function getSessionPropertyFilterQuery(
+           params[valParam] = vals;
+           condition =
+             operator === OPERATORS.equals
+-              ? `${col} = ANY({{${valParam}}})`
+-              : `${col} != ALL({{${valParam}}})`;
++              ? `${col} in ({{${valParam}}})`
++              : `${col} not in ({{${valParam}}})`;
+         } else if (REGEX_OPERATORS.includes(operator)) {
+           if (!value) return;
+ 
+           params[valParam] = value;
+           condition =
+             operator === OPERATORS.regex
+-              ? `${col} ~* {{${valParam}}}`
+-              : `${col} !~* {{${valParam}}}`;
++              ? `${col} regexp {{${valParam}}}`
++              : `${col} not regexp {{${valParam}}}`;
+         } else {
+           if (!value) return;
+ 
+           params[valParam] = `%${value}%`;
+           condition =
+             operator === OPERATORS.contains
+-              ? `${col} ilike {{${valParam}}}`
+-              : `${col} not ilike {{${valParam}}}`;
++              ? `${col} like {{${valParam}}}`
++              : `${col} not like {{${valParam}}}`;
+         }
+         break;
+       }
+     }
+ 
+     clauses.push(
+-      `bool_or(data_key = {{${keyParam}}} and data_type = ${dataType} and ${condition})`,
++      `max(data_key = {{${keyParam}}} and data_type = ${dataType} and ${condition})`,
+     );
+   });
+ 
+@@ -737,28 +692,25 @@ async function executeRawQuery(
      log('NAME:\n', name);
    }
    const params = [];
 -  const schema = getSchema();
--
--  if (schema) {
--    await client.$executeRawUnsafe(`SET search_path TO "${schema}";`);
--  }
  
    const query = sql?.replaceAll(/\{\{\s*(\w+)(::\w+)?\s*}}/g, (...args) => {
-     const [, name, type] = args;
-@@ -272,12 +275,9 @@ async function rawQuery(sql: string, data: Record<string, any>, name?: string):
+-    const [, name, type] = args;
++    const [, name] = args;
  
-     params.push(value);
+     const value = data[name];
+ 
+-    params.push(value);
++    // Arrays are expanded for use with `in (...)`
++    if (Array.isArray(value)) {
++      params.push(...value);
  
 -    return `$${params.length}${type ?? ''}`;
-+    return '?';
-   });
+-  });
++      return value.map(() => '?').join(', ');
++    }
  
--  if (process.env.DATABASE_REPLICA_URL && '$replica' in client) {
--    return client.$replica().$queryRawUnsafe(query, ...params);
+-  const queryClient = getRawQueryClient(client, {
+-    useReplica: !!process.env.DATABASE_REPLICA_URL,
+-    write,
+-  });
++    params.push(value);
+ 
+-  if (schema) {
+-    await queryClient.$executeRawUnsafe(`SET search_path TO "${schema}";`);
 -  }
-   return client.$queryRawUnsafe(query, ...params);
++    return '?';
++  });
+ 
+-  return queryClient.$queryRawUnsafe(query, ...params);
++  return client.$queryRawUnsafe(query, ...params);
  }
  
-@@ -396,6 +396,7 @@ export default {
+ async function rawQuery(sql: string, data: Record<string, any>, name?: string): Promise<any> {
+@@ -846,7 +798,6 @@ function getSearchParameters(query: string, filters: Record<string, any>[]) {
+         typeof value === 'string'
+           ? {
+               [value]: query,
+-              mode: 'insensitive',
+             }
+           : parseFilter(value),
+     };
+@@ -904,6 +855,7 @@ export default {
    getDateSQL,
+   getDateStringSQL,
    getDateWeeklySQL,
-   getFilterQuery,
 +  getIsoDateSQL,
+   getFilterQuery,
+   getPropertyFilterQuery,
    getSearchParameters,
-   getTimestampDiffSQL,
-   getSearchSQL,
+diff --git a/src/queries/prisma/website.ts b/src/queries/prisma/website.ts
+index 6dc1e220..9957fa1e 100644
+--- a/src/queries/prisma/website.ts
++++ b/src/queries/prisma/website.ts
+@@ -1,7 +1,7 @@
+ import { z } from 'zod';
+ import type { Prisma, Website } from '@/generated/prisma/client';
+ import { BOARD_TYPES } from '@/lib/boards';
+-import prisma, { getSchema } from '@/lib/prisma';
++import prisma from '@/lib/prisma';
+ import redis from '@/lib/redis';
+ import { sanitizeSortFilters } from '@/lib/sort';
+ import type { PageResult, QueryFilters } from '@/lib/types';
+@@ -52,18 +52,12 @@ async function deleteWebsiteDependentData(tx: any, websiteId: string) {
+ 
+   // Follow the real EventData -> WebsiteEvent dependency to clean up any legacy rows
+   // whose duplicated websiteId drifted from the parent event row.
+-  const schema = getSchema();
+-
+-  if (schema) {
+-    await tx.$executeRawUnsafe(`SET search_path TO "${schema}";`);
+-  }
+-
+   await tx.$executeRawUnsafe(
+     `
+       delete from event_data
+-      using website_event
+-      where event_data.website_event_id = website_event.event_id
+-        and website_event.website_id = $1
++      where website_event_id in (
++        select event_id from website_event where website_id = ?
++      )
+     `,
+     websiteId,
+   );
+@@ -238,16 +232,26 @@ export async function transferWebsite(
+     const updated = await tx.website.update({ where: { id: websiteId }, data: owner });
+ 
+     if (current?.teamId || current?.userId) {
+-      await tx.board.updateMany({
++      // JSON path filters are not supported on SQLite, match board parameters in JS.
++      const boards = await tx.board.findMany({
+         where: {
+           type: BOARD_TYPES.website,
+-          parameters: { path: ['websiteId'], equals: websiteId },
+           ...(current.teamId
+             ? { teamId: current.teamId }
+             : { userId: current.userId, teamId: null }),
+         },
+-        data: owner,
++        select: { id: true, parameters: true },
+       });
++      const boardIds = boards
++        .filter(board => (board.parameters as Record<string, any>)?.websiteId === websiteId)
++        .map(board => board.id);
++
++      if (boardIds.length) {
++        await tx.board.updateMany({
++          where: { id: { in: boardIds } },
++          data: owner,
++        });
++      }
+     }
+ 
+     return updated;
+diff --git a/src/queries/sql/attribution/getAttribution.ts b/src/queries/sql/attribution/getAttribution.ts
+index de30bffa..06b26b63 100644
+--- a/src/queries/sql/attribution/getAttribution.ts
++++ b/src/queries/sql/attribution/getAttribution.ts
+@@ -115,7 +115,7 @@ async function relationalQuery(
+     on s.session_id = m.session_id
+     where we.website_id = {{websiteId::uuid}}
+           and we.created_at between {{startDate}} and {{endDate}}
+-          and we.referrer_domain != regexp_replace(we.hostname, '^www.', '')
++          and we.referrer_domain != iif(we.hostname like 'www.%', substr(we.hostname, 5), we.hostname)
+           and we.referrer_domain != ''
+     group by 1
+     order by 2 desc
+@@ -173,7 +173,10 @@ async function relationalQuery(
+         and website_event.${column} = {{step}}
+         ${filterQuery}`;
+   const jsonDimensions = dimensions
+-    .map(([name]) => `        '${name}', coalesce((select json_agg(dim_row order by dim_row.value desc) from ${name} dim_row), '[]'::json)`)
++    .map(
++      ([name]) =>
++        `        '${name}', (select json_group_array(json_object('name', dim_row.name, 'value', dim_row.value) order by dim_row.value desc) from ${name} dim_row)`,
++    )
+     .join(',\n');
+   const query = `
+     ${eventQuery}
+@@ -181,12 +184,16 @@ async function relationalQuery(
+     ${dimensionCtes},
+     total AS (${totalQuery}
+     )
+-    select json_build_object(
++    select json_object(
+ ${jsonDimensions},
+-        'total', (select row_to_json(total_row) from total total_row)
++        'total', (select json_object('pageviews', total_row.pageviews, 'visitors', total_row.visitors, 'visits', total_row.visits) from total total_row)
+     ) as result`;
+ 
+-  return rawQuery(query, queryParams).then(result => result?.[0]?.result);
++  return rawQuery(query, queryParams).then(result => {
++    const value = result?.[0]?.result;
++
++    return typeof value === 'string' ? JSON.parse(value) : value;
++  });
+ }
+ 
+ async function clickhouseQuery(
+diff --git a/src/queries/sql/errors/query.ts b/src/queries/sql/errors/query.ts
+index 19b295fd..68566cc8 100644
+--- a/src/queries/sql/errors/query.ts
++++ b/src/queries/sql/errors/query.ts
+@@ -17,6 +17,7 @@ async function queryContext(scope: ErrorScope, filters?: ErrorFilters, issueId?:
+   };
+   const param = (name: string, type = 'String') =>
+     ch ? `{${name}:${type}}` : `{{${name}${type === 'UUID' ? '::uuid' : ''}}}`;
++  const isoDate = (field: string) => (ch ? field : prisma.getIsoDateSQL(field));
+   const conditions = [
+     `website_id = ${param('websiteId', 'UUID')}`,
+     `created_at > ${param('resetAt', 'DateTime64(3)')}`,
+@@ -43,7 +44,7 @@ async function queryContext(scope: ErrorScope, filters?: ErrorFilters, issueId?:
+       conditions.push(
+         ch
+           ? `positionCaseInsensitive(concat(name, ': ', message), ${param('search')}) > 0`
+-          : `position(${param('search')} in lower(name || ': ' || message)) > 0`,
++          : `instr(lower(name || ': ' || message), ${param('search')}) > 0`,
+       );
+     }
+     if (filters.status) {
+@@ -51,11 +52,11 @@ async function queryContext(scope: ErrorScope, filters?: ErrorFilters, issueId?:
+         where: { websiteId: scope.websiteId, status: filters.status },
+         select: { id: true },
+       });
+-      params.issueIds = ch ? issues.map(i => i.id) : issues.map(i => i.id).join(',');
++      params.issueIds = issues.map(i => i.id);
+       conditions.push(
+         ch
+           ? `has(${param('issueIds', 'Array(UUID)')}, issue_id)`
+-          : `issue_id::text = any(string_to_array(${param('issueIds')}, ','))`,
++          : `issue_id in (${param('issueIds')})`,
+       );
+     }
+   }
+@@ -74,13 +75,13 @@ async function queryContext(scope: ErrorScope, filters?: ErrorFilters, issueId?:
+     }
+     return prisma.rawQuery(sql, values);
+   };
+-  return { ch, from, run, param };
++  return { ch, from, run, param, isoDate };
+ }
+ 
+ export async function getErrorIssues(scope: ErrorScope, filters: ErrorQuery) {
+-  const { from, run, ch } = await queryContext(scope, filters);
++  const { from, run, ch, isoDate } = await queryContext(scope, filters);
+   const grouping = `select issue_id as "id", count(*) as "occurrences",
+-    count(distinct visit_id) as "visits", min(created_at) as "firstSeen", max(created_at) as "lastSeen"
++    count(distinct visit_id) as "visits", ${isoDate('min(created_at)')} as "firstSeen", ${isoDate('max(created_at)')} as "lastSeen"
+     ${from} group by issue_id`;
+   const [rows, totals] = await Promise.all([
+     run(
+@@ -108,13 +109,13 @@ export async function getErrorIssues(scope: ErrorScope, filters: ErrorQuery) {
+ }
+ 
+ export async function getErrorStats(scope: ErrorScope, filters: ErrorQuery, issueId?: string) {
+-  const { from, run, ch } = await queryContext(scope, filters, issueId);
++  const { from, run, ch, isoDate } = await queryContext(scope, filters, issueId);
+   const day = ch
+     ? "formatDateTime(created_at, '%Y-%m-%d', 'UTC')"
+-    : "to_char(created_at at time zone 'UTC', 'YYYY-MM-DD')";
++    : "strftime('%Y-%m-%d', created_at / 1000, 'unixepoch')";
+   const [totals, series] = await Promise.all([
+     run(`select count(*) as "occurrences", count(distinct visit_id) as "visits", count(distinct issue_id) as "issues",
+-      min(created_at) as "firstSeen", max(created_at) as "lastSeen" ${from}`),
++      ${isoDate('min(created_at)')} as "firstSeen", ${isoDate('max(created_at)')} as "lastSeen" ${from}`),
+     run(
+       `select ${day} as "date", count(*) as "occurrences" ${from} group by ${day} order by ${day}`,
+     ),
+@@ -154,7 +155,7 @@ export async function getErrorValues(
+     ? ` and ${
+         ch
+           ? `positionCaseInsensitive(${column}, ${param('value')}) > 0`
+-          : `position(${param('value')} in lower(${column})) > 0`
++          : `instr(lower(${column}), ${param('value')}) > 0`
+       }`
+     : '';
+   const rows = await run(
+@@ -166,15 +167,15 @@ export async function getErrorValues(
+ }
+ 
+ export async function getErrorEvents(scope: ErrorScope, issueId: string, filters: ErrorQuery) {
+-  const { from, run } = await queryContext(scope, filters, issueId);
++  const { from, run, isoDate } = await queryContext(scope, filters, issueId);
+   const [rows, totals] = await Promise.all([
+-    run(`select event_id as "id", created_at as "createdAt", name, message, handled, release, environment,
++    run(`select event_id as "id", ${isoDate('created_at')} as "createdAt", name, message, handled, release, environment,
+       browser, os, device, url_path as "urlPath", session_id as "sessionId", visit_id as "visitId"
+       ${from} order by created_at desc, event_id limit ${filters.pageSize} offset ${(filters.page - 1) * filters.pageSize}`),
+     run(`select count(*) as "count" ${from}`),
+   ]);
+   return {
+-    data: rows,
++    data: rows.map(row => ({ ...row, handled: Boolean(row.handled) })),
+     count: Number(totals[0]?.count || 0),
+     page: filters.page,
+     pageSize: filters.pageSize,
+@@ -182,9 +183,9 @@ export async function getErrorEvents(scope: ErrorScope, issueId: string, filters
+ }
+ 
+ export async function getErrorEvent(scope: ErrorScope, issueId: string, eventId: string) {
+-  const { from, run, param, ch } = await queryContext(scope, undefined, issueId);
++  const { from, run, param, isoDate } = await queryContext(scope, undefined, issueId);
+   const rows = await run(
+-    `select event_id as "id", created_at as "createdAt", name, message, stack, frames, tags,
++    `select event_id as "id", ${isoDate('created_at')} as "createdAt", name, message, stack, frames, tags,
+     handled, release, environment, browser, os, device, url_path as "urlPath",
+     session_id as "sessionId", visit_id as "visitId" ${from} and event_id = ${param('eventId', 'UUID')} limit 1`,
+     { eventId },
+@@ -200,8 +201,9 @@ export async function getErrorEvent(scope: ErrorScope, issueId: string, eventId:
+   );
+   return {
+     ...event,
+-    frames: ch ? JSON.parse(event.frames) : event.frames,
+-    tags: ch ? JSON.parse(event.tags) : event.tags,
++    handled: Boolean(event.handled),
++    frames: typeof event.frames === 'string' ? JSON.parse(event.frames) : event.frames,
++    tags: typeof event.tags === 'string' ? JSON.parse(event.tags) : event.tags,
+     replayId: replays.length ? event.visitId : null,
+   };
+ }
+diff --git a/src/queries/sql/errors/store.ts b/src/queries/sql/errors/store.ts
+index 1b145cce..47f996fd 100644
+--- a/src/queries/sql/errors/store.ts
++++ b/src/queries/sql/errors/store.ts
+@@ -10,11 +10,11 @@ export async function consumeErrorQuota(websiteId: string) {
+     Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, 100000) : 120;
+   const rows = await prisma.writeRawQuery(
+     `insert into error_rate_limit (website_id, bucket, count)
+-     values ({{websiteId::uuid}}, date_trunc('minute', now()), 1)
++     values ({{websiteId::uuid}}, unixepoch() / 60 * 60000, 1)
+      on conflict (website_id) do update set
+        bucket = excluded.bucket,
+        count = case when error_rate_limit.bucket = excluded.bucket
+-         then least(error_rate_limit.count + 1, {{limit}} + 1) else 1 end
++         then min(error_rate_limit.count + 1, {{limit}} + 1) else 1 end
+      returning count`,
+     { websiteId, limit },
+   );
+@@ -50,16 +50,25 @@ export async function saveError(
+     await prisma.transaction(async (tx: Prisma.TransactionClient) => {
+       // INSERT ON CONFLICT handles simultaneous first occurrences without an
+       // ORM read-before-create race, and preserves existing workflow state.
+-      await tx.errorIssue.createMany({ data: [issue], skipDuplicates: true });
+-      await tx.errorEvent.createMany({
+-        data: [{ ...event, frames: event.frames.map(frame => ({ ...frame })) }],
+-        skipDuplicates: true,
++      await tx.$executeRawUnsafe(
++        `insert into error_issue (issue_id, website_id, fingerprint, title)
++         values (?, ?, ?, ?)
++         on conflict do nothing`,
++        issue.id,
++        issue.websiteId,
++        issue.fingerprint,
++        issue.title,
++      );
++      await tx.errorEvent.upsert({
++        where: { websiteId_id: { websiteId: event.websiteId, id: event.id } },
++        create: { ...event, frames: event.frames.map(frame => ({ ...frame })) },
++        update: {},
+       });
+     });
+   } else {
+     // State exists before the event becomes visible. An interrupted dual write can
+     // leave an empty issue; list queries only include issues with retained events.
+-    await prisma.client.errorIssue.createMany({ data: [issue], skipDuplicates: true });
++    await prisma.client.errorIssue.upsert({ where: { id: issue.id }, create: issue, update: {} });
+     const { rawQuery, insert } = clickhouse;
+     const existing = await rawQuery<any[]>(
+       'select event_id from error_event final where website_id = {websiteId:UUID} and event_id = {eventId:UUID} limit 1',
 diff --git a/src/queries/sql/events/getEventData.ts b/src/queries/sql/events/getEventData.ts
-index 4a3fac86..21cc1820 100644
+index ebd0df98..0efd5ece 100644
 --- a/src/queries/sql/events/getEventData.ts
 +++ b/src/queries/sql/events/getEventData.ts
 @@ -14,7 +14,7 @@ export async function getEventData(...args: [websiteId: string, filters: QueryFi
@@ -179,7 +750,7 @@ index 4a3fac86..21cc1820 100644
    const { page = 1, pageSize } = filters;
    const size = +pageSize || DEFAULT_PAGE_SIZE;
    const offset = +size * (+page - 1);
-@@ -58,9 +58,9 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
+@@ -57,9 +57,9 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
        event_data.data_key as "dataKey",
        event_data.string_value as "stringValue",
        event_data.number_value as "numberValue",
@@ -191,6 +762,19 @@ index 4a3fac86..21cc1820 100644
      from event_data
      join website_event on website_event.event_id = event_data.website_event_id
        and website_event.website_id = {{websiteId::uuid}}
+diff --git a/src/queries/sql/events/getEventDataArraySeries.ts b/src/queries/sql/events/getEventDataArraySeries.ts
+index 8e06e906..3f7f640d 100644
+--- a/src/queries/sql/events/getEventDataArraySeries.ts
++++ b/src/queries/sql/events/getEventDataArraySeries.ts
+@@ -49,7 +49,7 @@ async function relationalQuery(
+       and website_event.created_at between {{startDate}} and {{endDate}}
+       and website_event.event_type = 2
+       and website_event.event_name = {{eventName}}
+-    cross join lateral jsonb_array_elements_text(coalesce(event_data.string_value, '[]')::jsonb) as array_item(value)
++    cross join json_each(iif(json_valid(event_data.string_value), event_data.string_value, '[]')) as array_item
+     ${cohortQuery}
+     ${joinSessionQuery}
+     where event_data.website_id = {{websiteId::uuid}}
 diff --git a/src/queries/sql/events/getEventDataById.ts b/src/queries/sql/events/getEventDataById.ts
 index 8abd5808..a3c712b7 100644
 --- a/src/queries/sql/events/getEventDataById.ts
@@ -216,137 +800,280 @@ index 8abd5808..a3c712b7 100644
      from event_data
      join website_event on website_event.event_id = event_data.website_event_id
        and website_event.website_id = {{websiteId::uuid}}
-diff --git a/src/queries/sql/events/getWebsiteEventStats.ts b/src/queries/sql/events/getWebsiteEventStats.ts
-index 27179d10..c4ed7a69 100644
---- a/src/queries/sql/events/getWebsiteEventStats.ts
-+++ b/src/queries/sql/events/getWebsiteEventStats.ts
-@@ -34,7 +34,7 @@ async function relationalQuery(
-   return rawQuery(
-     `
+diff --git a/src/queries/sql/events/getEventDataNumericStats.ts b/src/queries/sql/events/getEventDataNumericStats.ts
+index 5977ff3a..6c1c1dd8 100644
+--- a/src/queries/sql/events/getEventDataNumericStats.ts
++++ b/src/queries/sql/events/getEventDataNumericStats.ts
+@@ -41,7 +41,7 @@ async function relationalQuery(
      select
--      cast(coalesce(sum(t.c), 0) as bigint) as "events",
-+      coalesce(sum(t.c), 0) as "events",
-       count(distinct t.session_id) as "visitors",
-       count(distinct t.visit_id) as "visits",
-       count(distinct t.event_name) as "uniqueEvents"
+       coalesce(sum(cast(event_data.number_value as decimal)), 0) as "total",
+       coalesce(avg(cast(event_data.number_value as decimal)), 0) as "average",
+-      coalesce(percentile_cont(0.5) within group (order by event_data.number_value), 0) as "median",
++      coalesce(percentile_cont(event_data.number_value, 0.5), 0) as "median",
+       coalesce(max(event_data.number_value), 0) as "max",
+       coalesce(min(event_data.number_value), 0) as "min"
+     from event_data
+diff --git a/src/queries/sql/events/getEventDataPivot.ts b/src/queries/sql/events/getEventDataPivot.ts
+index a0d2cb01..8cbee752 100644
+--- a/src/queries/sql/events/getEventDataPivot.ts
++++ b/src/queries/sql/events/getEventDataPivot.ts
+@@ -26,7 +26,8 @@ async function relationalQuery(
+   eventFilters: EventPropertyFilter[] = [],
+ ) {
+   const { timezone = 'utc' } = filters;
+-  const { pagedRawQuery, parseFilters, getPropertyFilterQuery, getDateStringSQL } = prisma;
++  const { pagedRawQuery, parseFilters, getPropertyFilterQuery, getDateStringSQL, getIsoDateSQL } =
++    prisma;
+ 
+   const { filterQuery, cohortQuery, joinSessionQuery, queryParams } = parseFilters({
+     ...filters,
+@@ -35,7 +36,7 @@ async function relationalQuery(
+   });
+   const { sql: pfSQL, params: pfParams } = getPropertyFilterQuery(eventFilters, 'event', timezone);
+ 
+-  return pagedRawQuery(
++  const result = await pagedRawQuery(
+     `
+     with paged_events as (
+       select website_event.event_id, max(website_event.created_at) as sort_created_at
+@@ -57,9 +58,9 @@ async function relationalQuery(
+       website_event.session_id as "sessionId",
+       website_event.event_name as "eventName",
+       website_event.url_path as "urlPath",
+-      max(website_event.created_at) as "createdAt",
+-      array_agg(event_data.data_key order by event_data.data_key asc) as "propertyKeys",
+-      array_agg(
++      ${getIsoDateSQL('max(website_event.created_at)')} as "createdAt",
++      json_group_array(event_data.data_key order by event_data.data_key asc) as "propertyKeys",
++      json_group_array(
+         coalesce(
+           case when event_data.data_type = 1 then event_data.string_value end,
+           case when event_data.data_type = 2 then cast(event_data.number_value as varchar) end,
+@@ -88,6 +89,8 @@ async function relationalQuery(
+     filters,
+     FUNCTION_NAME,
+   );
++
++  return { ...result, data: result.data.map(parsePivotRow) };
+ }
+ 
+ async function clickhouseQuery(
+@@ -154,3 +157,12 @@ async function clickhouseQuery(
+     FUNCTION_NAME,
+   );
+ }
++
++function parsePivotRow(row: any) {
++  return {
++    ...row,
++    propertyKeys: typeof row.propertyKeys === 'string' ? JSON.parse(row.propertyKeys) : row.propertyKeys,
++    propertyValues:
++      typeof row.propertyValues === 'string' ? JSON.parse(row.propertyValues) : row.propertyValues,
++  };
++}
+diff --git a/src/queries/sql/events/getEventDataValues.ts b/src/queries/sql/events/getEventDataValues.ts
+index 190d7c3e..5ccdb4f7 100644
+--- a/src/queries/sql/events/getEventDataValues.ts
++++ b/src/queries/sql/events/getEventDataValues.ts
+@@ -45,14 +45,14 @@ async function relationalQuery(
+       select
+         array_item.value as "value",
+         count(*) as "total",
+-        (sum(count(*)) over ())::bigint as "grandTotal"
++        sum(count(*)) over () as "grandTotal"
+       from event_data
+       join website_event on website_event.event_id = event_data.website_event_id
+         and website_event.website_id = {{websiteId::uuid}}
+         and website_event.created_at between {{startDate}} and {{endDate}}
+         and website_event.event_type = 2
+         ${eventNameFilter}
+-      cross join lateral jsonb_array_elements_text(coalesce(event_data.string_value, '[]')::jsonb) as array_item(value)
++      cross join json_each(iif(json_valid(event_data.string_value), event_data.string_value, '[]')) as array_item
+       ${cohortQuery}
+       ${joinSessionQuery}
+       where event_data.website_id = {{websiteId::uuid}}
+@@ -78,7 +78,7 @@ async function relationalQuery(
+         else string_value
+       end as "value",
+       count(*) as "total",
+-      (sum(count(*)) over ())::bigint as "grandTotal"
++      sum(count(*)) over () as "grandTotal"
+     from event_data
+     join website_event on website_event.event_id = event_data.website_event_id
+       and website_event.website_id = {{websiteId::uuid}}
 diff --git a/src/queries/sql/events/getWebsiteEvents.ts b/src/queries/sql/events/getWebsiteEvents.ts
-index f11d3ff1..15c35834 100644
+index e2a232ed..9f69fc5c 100644
 --- a/src/queries/sql/events/getWebsiteEvents.ts
 +++ b/src/queries/sql/events/getWebsiteEvents.ts
-@@ -13,7 +13,7 @@ export function getWebsiteEvents(...args: [websiteId: string, filters: QueryFilt
+@@ -16,7 +16,7 @@ export function getWebsiteEvents(
  }
  
  async function relationalQuery(websiteId: string, filters: QueryFilters) {
--  const { pagedRawQuery, parseFilters } = prisma;
-+  const { pagedRawQuery, parseFilters, getIsoDateSQL } = prisma;
-   const { search } = filters;
-   const { filterQuery, dateQuery, cohortQuery, queryParams } = parseFilters({
-     ...filters,
-@@ -21,8 +21,8 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
-   });
+-  const { rawQuery, parseFilters } = prisma;
++  const { rawQuery, parseFilters, getIsoDateSQL } = prisma;
+   const { search, page = 1, pageSize, maxResults, orderBy } = filters;
+   const size = +pageSize || DEFAULT_PAGE_SIZE;
+   const offset = +size * (+page - 1);
+@@ -28,8 +28,8 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
+   const searchParams = search ? { eventSearch: `%${search}%` } : {};
  
    const searchQuery = search
--    ? `and ((event_name ilike {{search}} and event_type = 2)
--           or (url_path ilike {{search}} and event_type = 1))`
-+    ? `and ((event_name like {{search}} and event_type = 2)
-+           or (url_path like {{search}} and event_type = 1))`
+-    ? `and ((event_name ilike {{eventSearch}} and event_type = ${EVENT_TYPE.customEvent})
+-           or (url_path ilike {{eventSearch}} and event_type = ${EVENT_TYPE.pageView}))`
++    ? `and ((event_name like {{eventSearch}} and event_type = ${EVENT_TYPE.customEvent})
++           or (url_path like {{eventSearch}} and event_type = ${EVENT_TYPE.pageView}))`
      : '';
  
-   return pagedRawQuery(
-@@ -31,7 +31,7 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
-       website_event.event_id as "id",
+   const eventQuery = `
+@@ -69,7 +69,7 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
+     `
+     with paged_events as (
+       ${eventQuery}
+-      order by created_at desc
++      order by website_event.created_at desc
+       limit ${size} offset ${offset}
+     ),
+     paged_event_data as (
+@@ -84,7 +84,7 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
        website_event.website_id as "websiteId", 
        website_event.session_id as "sessionId",
+       website_event.visit_id as "visitId",
 -      website_event.created_at as "createdAt",
 +      ${getIsoDateSQL('website_event.created_at')} as "createdAt",
        website_event.hostname,
        website_event.url_path as "urlPath",
        website_event.url_query as "urlQuery",
+diff --git a/src/queries/sql/funnels/getFunnel.ts b/src/queries/sql/funnels/getFunnel.ts
+index b49e960f..fb2728b3 100644
+--- a/src/queries/sql/funnels/getFunnel.ts
++++ b/src/queries/sql/funnels/getFunnel.ts
+@@ -192,8 +192,8 @@ export async function getFunnelTimes(
+         parameters,
+         filters,
+         timesQuery(
+-          'percentile_disc(0.5) within group (order by floor(seconds))',
+-          from => `extract(epoch from (created_at - ${from}))`,
++          'percentile_disc(floor(seconds), 0.5)',
++          from => `((created_at - ${from}) / 1000.0)`,
+         ),
+       ),
+     [CLICKHOUSE]: () =>
+@@ -336,10 +336,10 @@ async function relationalQuery(
+         let val = f.value;
+         if (f.operator === 'neq') op = '!=';
+         else if (f.operator === 'c') {
+-          op = 'ilike';
++          op = 'like';
+           val = `%${val}%`;
+         } else if (f.operator === 'dnc') {
+-          op = 'not ilike';
++          op = 'not like';
+           val = `%${val}%`;
+         }
+         extraParams[valParam] = val;
 diff --git a/src/queries/sql/getChannelExpandedMetrics.ts b/src/queries/sql/getChannelExpandedMetrics.ts
-index c43e2544..5c1dac02 100644
+index 15c0af5b..f7f3b725 100644
 --- a/src/queries/sql/getChannelExpandedMetrics.ts
 +++ b/src/queries/sql/getChannelExpandedMetrics.ts
-@@ -84,16 +84,16 @@ async function relationalQuery(
-       channels as (
-         select case
+@@ -53,9 +53,10 @@ async function relationalQuery(
+       ? `sum(case when visit_stats.c = 1 and visit_stats.has_custom_event = 0 then 1 else 0 end) as "bounces",`
+       : '0 as "bounces",';
+ 
++  // MATERIALIZED lets SQLite index the CTEs for the final join (orders of magnitude faster)
+   return rawQuery(
+     `
+-      WITH prefix AS (
++      WITH prefix AS MATERIALIZED (
+         select case when website_event.utm_medium LIKE 'p%' OR
+             website_event.utm_medium LIKE '%ppc%' OR
+             website_event.utm_medium LIKE '%retargeting%' OR
+@@ -84,15 +85,15 @@ async function relationalQuery(
              when referrer_domain = '' and url_query = '' then 'direct'
--            when ${toPostgresPositionClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
--            when ${toPostgresPositionClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
+             when ${toPostgresPositionClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
+             when ${toPostgresPositionClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
 -            when utm_medium ilike '%affiliate%' then 'affiliate'
 -            when utm_medium ilike '%sms%' or utm_source ilike '%sms%' then 'sms'
++            when utm_medium like '%affiliate%' then 'affiliate'
++            when utm_medium like '%sms%' or utm_source like '%sms%' then 'sms'
+             when ${toPostgresPositionClause('referrer_domain', LLM_DOMAINS)} then 'llm'
 -            when ${toPostgresPositionClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium ilike '%organic%' then concat(prefix, 'Search')
--            when ${toPostgresPositionClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
++            when ${toPostgresPositionClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium like '%organic%' then concat(prefix, 'Search')
+             when ${toPostgresPositionClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
 -            when ${toPostgresPositionClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium ilike '%mail%' then 'email'
 -            when ${toPostgresPositionClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium ilike '%shop%' then concat(prefix, 'Shopping')
 -            when ${toPostgresPositionClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium ilike '%video%' then concat(prefix, 'Video')
 -            when referrer_domain != regexp_replace(hostname, '^www.', '') and referrer_domain != '' then 'referral'
-+            when ${toPositionClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
-+            when ${toPositionClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
-+            when utm_medium like '%affiliate%' then 'affiliate'
-+            when utm_medium like '%sms%' or utm_source like '%sms%' then 'sms'
-+            when ${toPositionClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium like '%organic%' then concat(prefix, 'Search')
-+            when ${toPositionClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
-+            when ${toPositionClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium like '%mail%' then 'email'
-+            when ${toPositionClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium like '%shop%' then concat(prefix, 'Shopping')
-+            when ${toPositionClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium like '%video%' then concat(prefix, 'Video')
++            when ${toPostgresPositionClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium like '%mail%' then 'email'
++            when ${toPostgresPositionClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium like '%shop%' then concat(prefix, 'Shopping')
++            when ${toPostgresPositionClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium like '%video%' then concat(prefix, 'Video')
 +            when referrer_domain != iif(hostname like 'www.%', substr(hostname, 5), hostname) and referrer_domain != '' then 'referral'
              else '' end as "name",
              session_id,
              visit_id,
-@@ -193,6 +193,6 @@ function toClickHouseStringArray(arr: string[]): string {
-   return arr.map(p => `'${p.replace(/'/g, "\\'")}'`).join(', ');
+@@ -101,7 +102,7 @@ async function relationalQuery(
+             created_at
+         from prefix),
+ 
+-      visit_channels as (
++      visit_channels as MATERIALIZED (
+         select
+           session_id,
+           visit_id,
+@@ -120,7 +121,7 @@ async function relationalQuery(
+         ) as ranked_channels
+         where row_num = 1),
+ 
+-      visit_stats as (
++      visit_stats as MATERIALIZED (
+         select
+           session_id,
+           visit_id,
+@@ -250,5 +251,5 @@ function escapePostgresLikeValue(val: string) {
  }
  
--function toPostgresPositionClause(column: string, arr: string[]) {
--  return arr.map(val => `${column} ilike '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
-+function toPositionClause(column: string, arr: string[]) {
-+  return arr.map(val => `${column} like '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
+ function toPostgresPositionClause(column: string, arr: string[]) {
+-  return arr.map(val => `${column} ilike '%${escapePostgresLikeValue(val)}%'`).join(' OR\n  ');
++  return arr.map(val => `${column} like '%${escapePostgresLikeValue(val)}%' escape '\\'`).join(' OR\n  ');
  }
 diff --git a/src/queries/sql/getChannelMetrics.ts b/src/queries/sql/getChannelMetrics.ts
-index da28c049..56ef62db 100644
+index b369f26c..3fbb8ad0 100644
 --- a/src/queries/sql/getChannelMetrics.ts
 +++ b/src/queries/sql/getChannelMetrics.ts
-@@ -53,16 +53,16 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
-     channels as (
-       select case
+@@ -59,15 +59,15 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
            when referrer_domain = '' and url_query = '' then 'direct'
--          when ${toPostgresLikeClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
--          when ${toPostgresLikeClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
+           when ${toPostgresLikeClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
+           when ${toPostgresLikeClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
 -          when utm_medium ilike '%affiliate%' then 'affiliate'
 -          when utm_medium ilike '%sms%' or utm_source ilike '%sms%' then 'sms'
++          when utm_medium like '%affiliate%' then 'affiliate'
++          when utm_medium like '%sms%' or utm_source like '%sms%' then 'sms'
+           when ${toPostgresLikeClause('referrer_domain', LLM_DOMAINS)} then 'llm'
 -          when ${toPostgresLikeClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium ilike '%organic%' then concat(prefix, 'Search')
--          when ${toPostgresLikeClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
++          when ${toPostgresLikeClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium like '%organic%' then concat(prefix, 'Search')
+           when ${toPostgresLikeClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
 -          when ${toPostgresLikeClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium ilike '%mail%' then 'email'
 -          when ${toPostgresLikeClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium ilike '%shop%' then concat(prefix, 'Shopping')
 -          when ${toPostgresLikeClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium ilike '%video%' then concat(prefix, 'Video')
 -          when referrer_domain != regexp_replace(hostname, '^www.', '') and referrer_domain != '' then 'referral'
-+          when ${toLikeClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
-+          when ${toLikeClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
-+          when utm_medium like '%affiliate%' then 'affiliate'
-+          when utm_medium like '%sms%' or utm_source like '%sms%' then 'sms'
-+          when ${toLikeClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium like '%organic%' then concat(prefix, 'Search')
-+          when ${toLikeClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
-+          when ${toLikeClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium like '%mail%' then 'email'
-+          when ${toLikeClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium like '%shop%' then concat(prefix, 'Shopping')
-+          when ${toLikeClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium like '%video%' then concat(prefix, 'Video')
++          when ${toPostgresLikeClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium like '%mail%' then 'email'
++          when ${toPostgresLikeClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium like '%shop%' then concat(prefix, 'Shopping')
++          when ${toPostgresLikeClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium like '%video%' then concat(prefix, 'Video')
 +          when referrer_domain != iif(hostname like 'www.%', substr(hostname, 5), hostname) and referrer_domain != '' then 'referral'
            else '' end AS x,
-         count(distinct session_id) y
-       from prefix
-@@ -144,6 +144,6 @@ function toClickHouseStringArray(arr: string[]): string {
-   return arr.map(p => `'${p.replace(/'/g, "\\'")}'`).join(', ');
+           session_id,
+           visit_id,
+@@ -185,5 +185,5 @@ function escapePostgresLikeValue(val: string) {
  }
  
--function toPostgresLikeClause(column: string, arr: string[]) {
--  return arr.map(val => `${column} ilike '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
-+function toLikeClause(column: string, arr: string[]) {
-+  return arr.map(val => `${column} like '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
+ function toPostgresLikeClause(column: string, arr: string[]) {
+-  return arr.map(val => `${column} ilike '%${escapePostgresLikeValue(val)}%'`).join(' OR\n  ');
++  return arr.map(val => `${column} like '%${escapePostgresLikeValue(val)}%' escape '\\'`).join(' OR\n  ');
  }
 diff --git a/src/queries/sql/getRealtimeActivity.ts b/src/queries/sql/getRealtimeActivity.ts
-index c847b6f7..a265e99a 100644
+index b34a9ff2..58950c68 100644
 --- a/src/queries/sql/getRealtimeActivity.ts
 +++ b/src/queries/sql/getRealtimeActivity.ts
-@@ -13,7 +13,7 @@ export async function getRealtimeActivity(...args: [websiteId: string, filters:
+@@ -16,7 +16,7 @@ export async function getRealtimeActivity(
  }
  
  async function relationalQuery(websiteId: string, filters: QueryFilters) {
@@ -355,7 +1082,7 @@ index c847b6f7..a265e99a 100644
    const { queryParams, filterQuery, cohortQuery, dateQuery } = parseFilters({
      ...filters,
      websiteId,
-@@ -24,7 +24,7 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
+@@ -27,7 +27,7 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
      select
          website_event.session_id as "sessionId",
          website_event.event_name as "eventName",
@@ -365,10 +1092,10 @@ index c847b6f7..a265e99a 100644
          session.os,
          session.device,
 diff --git a/src/queries/sql/getValues.ts b/src/queries/sql/getValues.ts
-index 8573335b..2d65424f 100644
+index 536f3d81..78aeb07a 100644
 --- a/src/queries/sql/getValues.ts
 +++ b/src/queries/sql/getValues.ts
-@@ -23,7 +23,7 @@ async function relationalQuery(websiteId: string, column: string, filters: Query
+@@ -29,7 +29,7 @@ async function relationalQuery(websiteId: string, column: string, filters: Query
    let excludeDomain = '';
  
    if (column === 'referrer_domain') {
@@ -378,10 +1105,10 @@ index 8573335b..2d65424f 100644
    }
  
 diff --git a/src/queries/sql/getWebsiteDateRange.ts b/src/queries/sql/getWebsiteDateRange.ts
-index d6333ad5..20d3720d 100644
+index d5318e86..e0084b2d 100644
 --- a/src/queries/sql/getWebsiteDateRange.ts
 +++ b/src/queries/sql/getWebsiteDateRange.ts
-@@ -11,7 +11,7 @@ export async function getWebsiteDateRange(...args: [websiteId: string]) {
+@@ -14,7 +14,7 @@ export async function getWebsiteDateRange(
  }
  
  async function relationalQuery(websiteId: string) {
@@ -390,7 +1117,7 @@ index d6333ad5..20d3720d 100644
    const { queryParams } = parseFilters({
      startDate: new Date(DEFAULT_RESET_DATE),
      websiteId,
-@@ -20,8 +20,8 @@ async function relationalQuery(websiteId: string) {
+@@ -23,8 +23,8 @@ async function relationalQuery(websiteId: string) {
    const result = await rawQuery(
      `
      select
@@ -401,31 +1128,225 @@ index d6333ad5..20d3720d 100644
      from website_event
      where website_id = {{websiteId::uuid}}
        and created_at >= {{startDate}}
-diff --git a/src/queries/sql/getWebsiteStats.ts b/src/queries/sql/getWebsiteStats.ts
-index 527b9c15..dd998b48 100644
---- a/src/queries/sql/getWebsiteStats.ts
-+++ b/src/queries/sql/getWebsiteStats.ts
-@@ -40,11 +40,11 @@ async function relationalQuery(
+diff --git a/src/queries/sql/getWebsiteListCharts.ts b/src/queries/sql/getWebsiteListCharts.ts
+index b0ffa789..31715953 100644
+--- a/src/queries/sql/getWebsiteListCharts.ts
++++ b/src/queries/sql/getWebsiteListCharts.ts
+@@ -64,40 +64,36 @@ async function relationalQuery(
+     eventType != null
+       ? `and website_event.event_type = ${eventType}`
+       : `and website_event.event_type NOT IN (${EVENT_TYPE.customEvent}, ${EVENT_TYPE.performance})`;
+-  const bucketSql =
+-    timezone.toLowerCase() === 'utc'
+-      ? `
+-        to_char(
+-          date_trunc('day', website_event.created_at)
+-          + floor(extract(hour from website_event.created_at) / ${BUCKET_HOURS}) * interval '${BUCKET_HOURS} hour',
+-          'YYYY-MM-DD HH24:00:00'
+-        )
+-      `
+-      : `
+-        to_char(
+-          date_trunc('day', website_event.created_at at time zone '${timezone}')
+-          + floor(extract(hour from website_event.created_at at time zone '${timezone}') / ${BUCKET_HOURS}) * interval '${BUCKET_HOURS} hour',
+-          'YYYY-MM-DD HH24:00:00'
+-        )
++  const { getDateSQL } = prisma;
++  const hourSql = getDateSQL('website_event.created_at', 'hour', timezone);
++  const bucketSql = `
++        substr(${hourSql}, 1, 10) || ' ' ||
++        printf('%02d', cast(substr(${hourSql}, 12, 2) as integer) / ${BUCKET_HOURS} * ${BUCKET_HOURS}) ||
++        ':00:00'
+       `;
+ 
    return rawQuery(
      `
-     select
--      cast(coalesce(sum(t.c), 0) as bigint) as "pageviews",
-+      coalesce(sum(t.c), 0) as "pageviews",
-       count(distinct t.session_id) as "visitors",
-       count(distinct t.visit_id) as "visits",
-       ${bounceQuery} as "bounces",
--      cast(coalesce(sum(${getTimestampDiffSQL('t.min_time', 't.max_time')}), 0) as bigint) as "totaltime"
-+      coalesce(sum(${getTimestampDiffSQL('t.min_time', 't.max_time')}), 0) as "totaltime"
-     from (
+-    select
+-      "websiteId",
+-      x,
+-      count(distinct session_id) as y
+-    from (
++    with events as (
        select
-         website_event.session_id,
+         website_event.website_id as "websiteId",
+         ${bucketSql} as x,
+         website_event.session_id
+       from website_event
+-      where website_event.website_id = any({{websiteIds}}::uuid[])
++      where website_event.website_id in ({{websiteIds}})
+         ${eventTypeQuery}
+         and website_event.created_at between {{startDate}} and {{endDate}}
+-    ) as events
+-    group by grouping sets (("websiteId", x), ("websiteId"))
++    )
++    select "websiteId", x, y
++    from (
++      select "websiteId", x, count(distinct session_id) as y
++      from events
++      group by "websiteId", x
++      union all
++      select "websiteId", null as x, count(distinct session_id) as y
++      from events
++      group by "websiteId"
++    )
+     order by 1, 2
+     `,
+     { websiteIds, startDate, endDate },
+diff --git a/src/queries/sql/goals/getGoal.ts b/src/queries/sql/goals/getGoal.ts
+index 31975bb3..de4f3358 100644
+--- a/src/queries/sql/goals/getGoal.ts
++++ b/src/queries/sql/goals/getGoal.ts
+@@ -134,7 +134,7 @@ export async function getGoalSummary(
+       relationalQuery(
+         ...args,
+         summaryQuery(
+-          'percentile_disc(0.5) within group (order by floor(extract(epoch from (b.first_at - a.first_at))))',
++          'percentile_disc(floor((b.first_at - a.first_at) / 1000.0), 0.5)',
+         ),
+       ),
+     [CLICKHOUSE]: () =>
+diff --git a/src/queries/sql/heatmap/getHeatmap.ts b/src/queries/sql/heatmap/getHeatmap.ts
+index 1701b818..1118ffdc 100644
+--- a/src/queries/sql/heatmap/getHeatmap.ts
++++ b/src/queries/sql/heatmap/getHeatmap.ts
+@@ -121,8 +121,8 @@ async function relationalQuery(
+     `
+     select
+       h.url_path as "urlPath",
+-      count(*)::int as count,
+-      count(distinct h.visit_id)::int as sessions
++      count(*) as count,
++      count(distinct h.visit_id) as sessions
+     from heatmap_event h
+     ${filterContext.joinQuery}
+     where h.website_id = {{websiteId::uuid}}
+@@ -137,7 +137,11 @@ async function relationalQuery(
+     { ...filterContext.queryParams, websiteId, eventType, startDate, endDate },
+     FUNCTION_NAME,
+   );
+-  const pages = rawPages;
++  const pages = rawPages.map(page => ({
++    ...page,
++    count: Number(page.count),
++    sessions: Number(page.sessions),
++  }));
+ 
+   if (!urlPath) {
+     return { mode, pages, points: [], snapshot: null, scroll: emptyScroll() };
+@@ -154,20 +158,26 @@ async function relationalQuery(
+     }[] = await rawQuery(
+       `
+       select
+-        (floor(max_pct / ${SCROLL_BUCKET_SIZE}) * ${SCROLL_BUCKET_SIZE})::int as depth,
+-        count(*)::int as sessions,
+-        page_w::int as "pageW",
+-        page_h::int as "pageH",
+-        viewport_w::int as "viewportW",
+-        viewport_h::int as "viewportH"
++        cast(floor(max_pct / ${SCROLL_BUCKET_SIZE}) * ${SCROLL_BUCKET_SIZE} as integer) as depth,
++        count(*) as sessions,
++        page_w as "pageW",
++        page_h as "pageH",
++        viewport_w as "viewportW",
++        viewport_h as "viewportH"
+       from (
++        select visit_id, max_pct, page_w, page_h, viewport_w, viewport_h
++        from (
+         select
+           h.visit_id,
+-          max(h.scroll_pct) as max_pct,
+-          (mode() within group (order by h.page_w))::int as page_w,
+-          (mode() within group (order by h.page_h))::int as page_h,
+-          (mode() within group (order by h.viewport_w))::int as viewport_w,
+-          (mode() within group (order by h.viewport_h))::int as viewport_h
++          max(max(h.scroll_pct)) over (partition by h.visit_id) as max_pct,
++          h.page_w,
++          h.page_h,
++          h.viewport_w,
++          h.viewport_h,
++          row_number() over (
++            partition by h.visit_id
++            order by count(*) desc, h.page_w, h.page_h, h.viewport_w, h.viewport_h
++          ) as rn
+         from heatmap_event h
+         ${filterContext.joinQuery}
+         where h.website_id = {{websiteId::uuid}}
+@@ -180,7 +190,9 @@ async function relationalQuery(
+           and h.page_h is not null
+           and h.viewport_w is not null
+           and h.viewport_h is not null
+-        group by h.visit_id
++        group by h.visit_id, h.page_w, h.page_h, h.viewport_w, h.viewport_h
++        ) ranked
++        where rn = 1
+       ) per_session
+       group by depth, page_w, page_h, viewport_w, viewport_h
+       order by depth
+@@ -224,7 +236,7 @@ async function relationalQuery(
+     };
+   }
+ 
+-  const rawPoints: HeatmapPoint[] = await rawQuery(
++  const rawPoints: HeatmapPoint[] = (await rawQuery(
+     `
+     select
+       h.x,
+@@ -235,7 +247,7 @@ async function relationalQuery(
+       h.page_h as "pageH",
+       h.viewport_w as "viewportW",
+       h.viewport_h as "viewportH",
+-      count(*)::int as count
++      count(*) as count
+     from heatmap_event h
+     ${filterContext.joinQuery}
+     where h.website_id = {{websiteId::uuid}}
+@@ -265,7 +277,7 @@ async function relationalQuery(
+     `,
+     { ...filterContext.queryParams, websiteId, eventType, urlPath, startDate, endDate },
+     FUNCTION_NAME,
+-  );
++  )).map((point: HeatmapPoint) => ({ ...point, count: Number(point.count) }));
+ 
+   const viewport = pickSnapshotViewport(rawPoints);
+   const snapshot = await resolveHeatmapSnapshot({
+@@ -779,17 +791,17 @@ function getRelationalHeatmapPathFilterContext(filters: QueryFilters) {
+ 
+     switch (operator) {
+       case OPERATORS.equals:
+-        return `h.url_path = ANY({{${key}}})`;
++        return `h.url_path in ({{${key}}})`;
+       case OPERATORS.notEquals:
+-        return `h.url_path != ALL({{${key}}})`;
++        return `h.url_path not in ({{${key}}})`;
+       case OPERATORS.contains:
+-        return `h.url_path ilike {{${key}}}`;
++        return `h.url_path like {{${key}}}`;
+       case OPERATORS.doesNotContain:
+-        return `h.url_path not ilike {{${key}}}`;
++        return `h.url_path not like {{${key}}}`;
+       case OPERATORS.regex:
+-        return `h.url_path ~* {{${key}}}`;
++        return `h.url_path regexp {{${key}}}`;
+       case OPERATORS.notRegex:
+-        return `h.url_path !~* {{${key}}}`;
++        return `h.url_path not regexp {{${key}}}`;
+       default:
+         return '';
+     }
 diff --git a/src/queries/sql/pageviews/getPageviewExpandedMetrics.ts b/src/queries/sql/pageviews/getPageviewExpandedMetrics.ts
-index a0c489ac..78299fe3 100644
+index 23294124..9a425c3f 100644
 --- a/src/queries/sql/pageviews/getPageviewExpandedMetrics.ts
 +++ b/src/queries/sql/pageviews/getPageviewExpandedMetrics.ts
-@@ -51,10 +51,10 @@ async function relationalQuery(
-   let excludeDomain = '';
+@@ -52,16 +52,16 @@ async function relationalQuery(
+     );
+   const fullPathSearchQuery =
+     type === 'fullPath' && filters.search
+-      ? `and (case when website_event.url_query != '' then website_event.url_path || '?' || website_event.url_query else website_event.url_path end) ilike {{fullPathSearch}}`
++      ? `and (case when website_event.url_query != '' then website_event.url_path || '?' || website_event.url_query else website_event.url_path end) like {{fullPathSearch}}`
+       : '';
  
+   let entryExitQuery = '';
+   let excludeDomain = '';
    if (column === 'referrer_domain') {
 -    excludeDomain = `and website_event.referrer_domain != regexp_replace(website_event.hostname, '^www.', '')
 +    excludeDomain = `and website_event.referrer_domain != iif(website_event.hostname like 'www.%', substr(website_event.hostname, 5), website_event.hostname)
@@ -436,7 +1357,7 @@ index a0c489ac..78299fe3 100644
      }
    }
  
-@@ -209,7 +209,7 @@ export function toClickHouseGroupedReferrer(
+@@ -241,7 +241,7 @@ export function toClickHouseGroupedReferrer(
    ].join('\n');
  }
  
@@ -445,7 +1366,7 @@ index a0c489ac..78299fe3 100644
    domains: any[],
    column: string = 'referrer_domain',
  ): string {
-@@ -218,13 +218,13 @@ export function toPostgresGroupedReferrer(
+@@ -250,15 +250,15 @@ export function toPostgresGroupedReferrer(
      ...domains.map(group => {
        const matches = Array.isArray(group.match) ? group.match : [group.match];
  
@@ -462,36 +1383,47 @@ index a0c489ac..78299fe3 100644
 +function toLikeClause(column: string, arr: string[]) {
 +  return arr.map(val => `${column} like '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
  }
+ 
+ function getPageviewColumn(type: string) {
 diff --git a/src/queries/sql/pageviews/getPageviewMetrics.ts b/src/queries/sql/pageviews/getPageviewMetrics.ts
-index a7a705f1..dca09c4c 100644
+index 73746902..3000f50e 100644
 --- a/src/queries/sql/pageviews/getPageviewMetrics.ts
 +++ b/src/queries/sql/pageviews/getPageviewMetrics.ts
-@@ -47,7 +47,7 @@ async function relationalQuery(
-   let excludeDomain = '';
+@@ -44,13 +44,13 @@ async function relationalQuery(
+     );
+   const fullPathSearchQuery =
+     type === 'fullPath' && filters.search
+-      ? `and (case when website_event.url_query != '' then website_event.url_path || '?' || website_event.url_query else website_event.url_path end) ilike {{fullPathSearch}}`
++      ? `and (case when website_event.url_query != '' then website_event.url_path || '?' || website_event.url_query else website_event.url_path end) like {{fullPathSearch}}`
+       : '';
  
+   let entryExitQuery = '';
+   let excludeDomain = '';
    if (column === 'referrer_domain') {
 -    excludeDomain = `and website_event.referrer_domain != regexp_replace(website_event.hostname, '^www.', '')
 +    excludeDomain = `and website_event.referrer_domain != iif(website_event.hostname like 'www.%', substr(website_event.hostname, 5), website_event.hostname)
        and website_event.referrer_domain != ''`;
    }
  
-@@ -57,14 +57,21 @@ async function relationalQuery(
+@@ -59,15 +59,22 @@ async function relationalQuery(
  
      entryExitQuery = `
        join (
 -        select distinct on (visit_id)
 -          visit_id,
--          url_path
+-          url_path,
+-          url_query
 -        from website_event
 -        where website_event.website_id = {{websiteId::uuid}}
 -          and website_event.created_at between {{startDate}} and {{endDate}}
 -          and website_event.event_type NOT IN (2, 5)
 -        order by visit_id, created_at ${order}
-+        select visit_id, url_path
++        select visit_id, url_path, url_query
 +        from (
 +          select
 +            visit_id,
 +            url_path,
++            url_query,
 +            row_number() over (
 +              partition by visit_id
 +              order by created_at ${order}
@@ -505,134 +1437,14 @@ index a7a705f1..dca09c4c 100644
        ) x
        on x.visit_id = website_event.visit_id
      `;
-diff --git a/src/queries/sql/performance/getPerformanceStats.ts b/src/queries/sql/performance/getPerformanceStats.ts
-index 0c2b4950..f476037d 100644
---- a/src/queries/sql/performance/getPerformanceStats.ts
-+++ b/src/queries/sql/performance/getPerformanceStats.ts
-@@ -32,11 +32,11 @@ async function relationalQuery(
-   const result = await rawQuery(
+diff --git a/src/queries/sql/performance/getPerformanceChart.ts b/src/queries/sql/performance/getPerformanceChart.ts
+index 40570586..4e4ea26a 100644
+--- a/src/queries/sql/performance/getPerformanceChart.ts
++++ b/src/queries/sql/performance/getPerformanceChart.ts
+@@ -30,9 +30,9 @@ async function relationalQuery(
      `
      select
--      percentile_cont(0.75) within group (order by lcp) as lcp,
--      percentile_cont(0.75) within group (order by inp) as inp,
--      percentile_cont(0.75) within group (order by cls) as cls,
--      percentile_cont(0.75) within group (order by fcp) as fcp,
--      percentile_cont(0.75) within group (order by ttfb) as ttfb,
-+      percentile_cont(lcp, 0.75) as lcp,
-+      percentile_cont(inp, 0.75) as inp,
-+      percentile_cont(cls, 0.75) as cls,
-+      percentile_cont(fcp, 0.75) as fcp,
-+      percentile_cont(ttfb, 0.75) as ttfb,
-       count(*) as count
-     from website_event
-     ${cohortQuery}
-diff --git a/src/queries/sql/replays/getReplayChunks.ts b/src/queries/sql/replays/getReplayChunks.ts
-index 5c192172..ac73da87 100644
---- a/src/queries/sql/replays/getReplayChunks.ts
-+++ b/src/queries/sql/replays/getReplayChunks.ts
-@@ -23,7 +23,7 @@ export async function getReplayChunks(websiteId: string, visitId: string): Promi
- }
- 
- async function relationalQuery(websiteId: string, visitId: string): Promise<ReplayChunk[]> {
--  const { rawQuery } = prisma;
-+  const { rawQuery, getIsoDateSQL } = prisma;
- 
-   const chunks: {
-     sessionId: string;
-@@ -41,8 +41,8 @@ async function relationalQuery(websiteId: string, visitId: string): Promise<Repl
-       events,
-       chunk_index as "chunkIndex",
-       event_count as "eventCount",
--      started_at as "startedAt",
--      ended_at as "endedAt"
-+      ${getIsoDateSQL('started_at')} as "startedAt",
-+      ${getIsoDateSQL('ended_at')} as "endedAt"
-     from session_replay
-     where website_id = {{websiteId::uuid}}
-       and visit_id = {{visitId::uuid}}
-diff --git a/src/queries/sql/replays/getSessionReplays.ts b/src/queries/sql/replays/getSessionReplays.ts
-index d7e1535b..e9fbe574 100644
---- a/src/queries/sql/replays/getSessionReplays.ts
-+++ b/src/queries/sql/replays/getSessionReplays.ts
-@@ -15,7 +15,7 @@ export function getSessionReplays(
- }
- 
- async function relationalQuery(websiteId: string, filters: QueryFilters, sessionId?: string) {
--  const { pagedRawQuery, parseFilters } = prisma;
-+  const { pagedRawQuery, parseFilters, getIsoDateSQL } = prisma;
-   const { search } = filters;
-   const { filterQuery, cohortQuery, queryParams } = parseFilters({
-     ...filters,
-@@ -39,11 +39,11 @@ async function relationalQuery(websiteId: string, filters: QueryFilters, session
-   const sessionFilter = sessionId ? 'and sr.session_id = {{sessionId::uuid}}' : '';
- 
-   const searchQuery = search
--    ? `and (session.distinct_id ilike {{search}}
--           or session.city ilike {{search}}
--           or session.browser ilike {{search}}
--           or session.os ilike {{search}}
--           or session.device ilike {{search}})`
-+    ? `and (session.distinct_id like {{search}}
-+           or session.city like {{search}}
-+           or session.browser like {{search}}
-+           or session.os like {{search}}
-+           or session.device like {{search}})`
-     : '';
- 
-   return pagedRawQuery(
-@@ -59,10 +59,10 @@ async function relationalQuery(websiteId: string, filters: QueryFilters, session
-       session.city,
-       sum(sr.event_count) as "eventCount",
-       count(sr.replay_id) as "chunkCount",
--      min(sr.started_at) as "startedAt",
--      max(sr.ended_at) as "endedAt",
--      sum(extract(epoch from sr.ended_at - sr.started_at) * 1000)::bigint as "duration",
--      max(sr.created_at) as "createdAt"
-+      ${getIsoDateSQL('min(sr.started_at)')} as "startedAt",
-+      ${getIsoDateSQL('max(sr.ended_at)')} as "endedAt",
-+      sum(sr.ended_at - sr.started_at) as "duration",
-+      ${getIsoDateSQL('max(sr.created_at)')} as "createdAt"
-     from session_replay sr
-     join session on session.session_id = sr.session_id
-       and session.website_id = sr.website_id
-diff --git a/src/queries/sql/reports/getAttribution.ts b/src/queries/sql/reports/getAttribution.ts
-index a25c9289..848a3fd8 100644
---- a/src/queries/sql/reports/getAttribution.ts
-+++ b/src/queries/sql/reports/getAttribution.ts
-@@ -115,7 +115,7 @@ async function relationalQuery(
-     on s.session_id = m.session_id
-     where we.website_id = {{websiteId::uuid}}
-           and we.created_at between {{startDate}} and {{endDate}}
--          and we.referrer_domain != regexp_replace(we.hostname, '^www.', '')
-+          and we.referrer_domain != iif(we.hostname like 'www.%', substr(we.hostname, 5), we.hostname)
-           and we.referrer_domain != ''
-     group by 1
-     order by 2 desc
-diff --git a/src/queries/sql/reports/getFunnel.ts b/src/queries/sql/reports/getFunnel.ts
-index b1b55c2b..39862a14 100644
---- a/src/queries/sql/reports/getFunnel.ts
-+++ b/src/queries/sql/reports/getFunnel.ts
-@@ -72,10 +72,10 @@ async function relationalQuery(
-         let val = f.value;
-         if (f.operator === 'neq') op = '!=';
-         else if (f.operator === 'c') {
--          op = 'ilike';
-+          op = 'like';
-           val = `%${val}%`;
-         } else if (f.operator === 'dnc') {
--          op = 'not ilike';
-+          op = 'not like';
-           val = `%${val}%`;
-         }
-         extraParams[valParam] = val;
-diff --git a/src/queries/sql/reports/getPerformance.ts b/src/queries/sql/reports/getPerformance.ts
-index 9aaaffd9..0a6431a0 100644
---- a/src/queries/sql/reports/getPerformance.ts
-+++ b/src/queries/sql/reports/getPerformance.ts
-@@ -48,9 +48,9 @@ async function relationalQuery(
-     `
-     select
-       ${getDateSQL('created_at', unit, timezone)} t,
+       ${getDateSQL('website_event.created_at', unit, timezone)} t,
 -      percentile_cont(0.5) within group (order by ${metric}) as p50,
 -      percentile_cont(0.75) within group (order by ${metric}) as p75,
 -      percentile_cont(0.95) within group (order by ${metric}) as p95
@@ -642,7 +1454,28 @@ index 9aaaffd9..0a6431a0 100644
      from website_event
      ${cohortQuery}
      ${joinSessionQuery}
-@@ -67,21 +67,21 @@ async function relationalQuery(
+diff --git a/src/queries/sql/performance/getPerformanceMetrics.ts b/src/queries/sql/performance/getPerformanceMetrics.ts
+index 0d47e48a..2b4bdc34 100644
+--- a/src/queries/sql/performance/getPerformanceMetrics.ts
++++ b/src/queries/sql/performance/getPerformanceMetrics.ts
+@@ -46,9 +46,9 @@ async function relationalQuery(
+     `
+     select
+       ${column} as "name",
+-      percentile_cont(0.5) within group (order by ${metric}) as p50,
+-      percentile_cont(0.75) within group (order by ${metric}) as p75,
+-      percentile_cont(0.95) within group (order by ${metric}) as p95,
++      percentile_cont(${metric}, 0.5) as p50,
++      percentile_cont(${metric}, 0.75) as p75,
++      percentile_cont(${metric}, 0.95) as p95,
+       count(${metric}) as count
+     from website_event
+     ${cohortQuery}
+diff --git a/src/queries/sql/performance/getPerformanceStats.ts b/src/queries/sql/performance/getPerformanceStats.ts
+index f624fd99..2182a606 100644
+--- a/src/queries/sql/performance/getPerformanceStats.ts
++++ b/src/queries/sql/performance/getPerformanceStats.ts
+@@ -29,21 +29,21 @@ async function relationalQuery(
    const summaryResult = await rawQuery(
      `
      select
@@ -676,86 +1509,186 @@ index 9aaaffd9..0a6431a0 100644
 +      percentile_cont(ttfb, 0.5) as ttfb_p50,
 +      percentile_cont(ttfb, 0.75) as ttfb_p75,
 +      percentile_cont(ttfb, 0.95) as ttfb_p95,
-       count(*) as count
+       count(${metric}) as count
      from website_event
      ${cohortQuery}
-diff --git a/src/queries/sql/reports/getPerformanceMetrics.ts b/src/queries/sql/reports/getPerformanceMetrics.ts
-index 1e7aad48..8015d8a9 100644
---- a/src/queries/sql/reports/getPerformanceMetrics.ts
-+++ b/src/queries/sql/reports/getPerformanceMetrics.ts
-@@ -46,9 +46,9 @@ async function relationalQuery(
-     `
-     select
-       ${column} as "name",
--      percentile_cont(0.5) within group (order by ${metric}) as p50,
--      percentile_cont(0.75) within group (order by ${metric}) as p75,
--      percentile_cont(0.95) within group (order by ${metric}) as p95,
-+      percentile_cont(${metric}, 0.5) as p50,
-+      percentile_cont(${metric}, 0.75) as p75,
-+      percentile_cont(${metric}, 0.95) as p95,
-       count(*) as count
-     from website_event
-     ${cohortQuery}
-diff --git a/src/queries/sql/reports/getRevenueMetrics.ts b/src/queries/sql/reports/getRevenueMetrics.ts
-index 6553d2e0..f37ef269 100644
---- a/src/queries/sql/reports/getRevenueMetrics.ts
-+++ b/src/queries/sql/reports/getRevenueMetrics.ts
-@@ -182,10 +182,10 @@ async function relationalQuery(
+diff --git a/src/queries/sql/replays/getReplayChunks.ts b/src/queries/sql/replays/getReplayChunks.ts
+index 182c0703..d640a55c 100644
+--- a/src/queries/sql/replays/getReplayChunks.ts
++++ b/src/queries/sql/replays/getReplayChunks.ts
+@@ -36,7 +36,7 @@ async function relationalQuery(
+   visitId: string,
+   { endAt, endChunkIndex }: GetReplayChunksOptions,
+ ): Promise<ReplayChunk[]> {
+-  const { rawQuery } = prisma;
++  const { rawQuery, getIsoDateSQL } = prisma;
+   const endAtFilter = endAt
+     ? `
+       and started_at <= {{endAt}}
+@@ -65,8 +65,8 @@ async function relationalQuery(
+       events,
+       chunk_index as "chunkIndex",
+       event_count as "eventCount",
+-      started_at as "startedAt",
+-      ended_at as "endedAt"
++      ${getIsoDateSQL('started_at')} as "startedAt",
++      ${getIsoDateSQL('ended_at')} as "endedAt"
+     from session_replay
+     where website_id = {{websiteId::uuid}}
+       and visit_id = {{visitId::uuid}}
+diff --git a/src/queries/sql/replays/getReplayDistinctIds.ts b/src/queries/sql/replays/getReplayDistinctIds.ts
+index 8c0d0c71..59218164 100644
+--- a/src/queries/sql/replays/getReplayDistinctIds.ts
++++ b/src/queries/sql/replays/getReplayDistinctIds.ts
+@@ -48,14 +48,14 @@ async function relationalQuery(websiteId: string, visitIds: string[]) {
+     join session_link on session_link.website_id = sr.website_id
+       and session_link.session_id = sr.session_id
+     where sr.website_id = {{websiteId::uuid}}
+-      and sr.visit_id = any({{visitIds}}::uuid[])
++      and sr.visit_id in ({{visitIds}})
+     union
+     select distinct sr.visit_id as "visitId", session.distinct_id as "distinctId", false as "linked"
+     from session_replay sr
+     join session on session.website_id = sr.website_id
+       and session.session_id = sr.session_id
+     where sr.website_id = {{websiteId::uuid}}
+-      and sr.visit_id = any({{visitIds}}::uuid[])
++      and sr.visit_id in ({{visitIds}})
+       and session.distinct_id <> ''
+     `,
+     { websiteId, visitIds },
+diff --git a/src/queries/sql/replays/getSessionReplays.ts b/src/queries/sql/replays/getSessionReplays.ts
+index 9527033e..59feca11 100644
+--- a/src/queries/sql/replays/getSessionReplays.ts
++++ b/src/queries/sql/replays/getSessionReplays.ts
+@@ -15,7 +15,7 @@ export function getSessionReplays(
+ }
  
-     revenue_prefix AS (
+ async function relationalQuery(websiteId: string, filters: QueryFilters, sessionId?: string) {
+-  const { pagedRawQuery, parseFilters } = prisma;
++  const { pagedRawQuery, parseFilters, getIsoDateSQL } = prisma;
+   const { search, minDuration } = filters;
+   const minDurationMs = minDuration && minDuration > 0 ? minDuration * 1000 : undefined;
+   const { filterQuery, cohortQuery, queryParams, joinSessionQuery } = parseFilters({
+@@ -41,15 +41,15 @@ async function relationalQuery(websiteId: string, filters: QueryFilters, session
+   const sessionFilter = sessionId ? 'and sr.session_id = {{sessionId::uuid}}' : '';
+ 
+   const searchQuery = search
+-    ? `and (session.distinct_id ilike {{search}}
+-           or session.city ilike {{search}}
+-           or session.browser ilike {{search}}
+-           or session.os ilike {{search}}
+-           or session.device ilike {{search}})`
++    ? `and (session.distinct_id like {{search}}
++           or session.city like {{search}}
++           or session.browser like {{search}}
++           or session.os like {{search}}
++           or session.device like {{search}})`
+     : '';
+ 
+   const havingQuery = minDurationMs
+-    ? `having extract(epoch from max(sr.ended_at) - min(sr.started_at)) * 1000 >= {{minDurationMs}}`
++    ? `having max(sr.ended_at) - min(sr.started_at) >= {{minDurationMs}}`
+     : '';
+ 
+   return pagedRawQuery(
+@@ -65,10 +65,10 @@ async function relationalQuery(websiteId: string, filters: QueryFilters, session
+       session.city,
+       sum(sr.event_count) as "eventCount",
+       count(sr.replay_id) as "chunkCount",
+-      min(sr.started_at) as "startedAt",
+-      max(sr.ended_at) as "endedAt",
+-      (extract(epoch from max(sr.ended_at) - min(sr.started_at)) * 1000)::bigint as "duration",
+-      max(sr.created_at) as "createdAt"
++      ${getIsoDateSQL('min(sr.started_at)')} as "startedAt",
++      ${getIsoDateSQL('max(sr.ended_at)')} as "endedAt",
++      max(sr.ended_at) - min(sr.started_at) as "duration",
++      ${getIsoDateSQL('max(sr.created_at)')} as "createdAt"
+     from session_replay sr
+     join session on session.session_id = sr.session_id
+       and session.website_id = sr.website_id
+diff --git a/src/queries/sql/revenue/getRevenueMetrics.ts b/src/queries/sql/revenue/getRevenueMetrics.ts
+index b307e1f8..4250920f 100644
+--- a/src/queries/sql/revenue/getRevenueMetrics.ts
++++ b/src/queries/sql/revenue/getRevenueMetrics.ts
+@@ -134,13 +134,20 @@ async function relationalQuery(
+       group by revenue.session_id
+     ),
+     first_event as (
+-      select distinct on (session_id)
+-        session_id, referrer_domain, url_query, utm_medium, utm_source, hostname
+-      from website_event
+-      where website_id = {{websiteId::uuid}}
+-        and created_at between {{startDate}} and {{endDate}}
+-        and session_id in (select session_id from session_revenue)
+-      order by session_id, case when ${getAttributionMatch(filters, parseFilters)} then 0 else 1 end, created_at
++      select session_id, referrer_domain, url_query, utm_medium, utm_source, hostname
++      from (
++        select
++          session_id, referrer_domain, url_query, utm_medium, utm_source, hostname,
++          row_number() over (
++            partition by session_id
++            order by case when ${getAttributionMatch(filters, parseFilters)} then 0 else 1 end, created_at
++          ) as rn
++        from website_event
++        where website_id = {{websiteId::uuid}}
++          and created_at between {{startDate}} and {{endDate}}
++          and session_id in (select session_id from session_revenue)
++      )
++      where rn = 1
+     ),
+     attributed as (
        select
--        case when we.utm_medium ilike '%cp%' OR
--              we.utm_medium ilike '%ppc%' OR
--              we.utm_medium ilike '%retargeting%' OR
--              we.utm_medium ilike '%paid%' then 'paid' else 'organic' end AS prefix,
-+        case when we.utm_medium like '%cp%' OR
-+              we.utm_medium like '%ppc%' OR
-+              we.utm_medium like '%retargeting%' OR
-+              we.utm_medium like '%paid%' then 'paid' else 'organic' end AS prefix,
-         we.referrer_domain,
-         we.url_query,
-         we.utm_medium,
-@@ -206,16 +206,16 @@ async function relationalQuery(
+@@ -180,10 +187,10 @@ async function relationalQuery(
+     ${attributedQuery},
+     revenue_prefix as (
        select
-         case
+-        case when utm_medium ilike '%cp%' OR
+-              utm_medium ilike '%ppc%' OR
+-              utm_medium ilike '%retargeting%' OR
+-              utm_medium ilike '%paid%' then 'paid' else 'organic' end AS prefix,
++        case when utm_medium like '%cp%' OR
++              utm_medium like '%ppc%' OR
++              utm_medium like '%retargeting%' OR
++              utm_medium like '%paid%' then 'paid' else 'organic' end AS prefix,
+         coalesce(referrer_domain, '') as referrer_domain,
+         coalesce(url_query, '') as url_query,
+         utm_medium,
+@@ -198,15 +205,15 @@ async function relationalQuery(
            when referrer_domain = '' and url_query = '' then 'direct'
--          when ${toPostgresLikeClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
--          when ${toPostgresLikeClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
+           when ${toPostgresLikeClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
+           when ${toPostgresLikeClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
 -          when utm_medium ilike '%affiliate%' then 'affiliate'
 -          when utm_medium ilike '%sms%' or utm_source ilike '%sms%' then 'sms'
++          when utm_medium like '%affiliate%' then 'affiliate'
++          when utm_medium like '%sms%' or utm_source like '%sms%' then 'sms'
+           when ${toPostgresLikeClause('referrer_domain', LLM_DOMAINS)} then 'llm'
 -          when ${toPostgresLikeClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium ilike '%organic%' then concat(prefix, 'Search')
--          when ${toPostgresLikeClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
++          when ${toPostgresLikeClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium like '%organic%' then concat(prefix, 'Search')
+           when ${toPostgresLikeClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
 -          when ${toPostgresLikeClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium ilike '%mail%' then 'email'
 -          when ${toPostgresLikeClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium ilike '%shop%' then concat(prefix, 'Shopping')
 -          when ${toPostgresLikeClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium ilike '%video%' then concat(prefix, 'Video')
 -          when referrer_domain != regexp_replace(hostname, '^www.', '') and referrer_domain != '' then 'referral'
-+          when ${toLikeClause('url_query', PAID_AD_PARAMS)} then 'paidAds'
-+          when ${toLikeClause('utm_medium', ['referral', 'app', 'link'])} then 'referral'
-+          when utm_medium like '%affiliate%' then 'affiliate'
-+          when utm_medium like '%sms%' or utm_source like '%sms%' then 'sms'
-+          when ${toLikeClause('referrer_domain', SEARCH_DOMAINS)} or utm_medium like '%organic%' then concat(prefix, 'Search')
-+          when ${toLikeClause('referrer_domain', SOCIAL_DOMAINS)} then concat(prefix, 'Social')
-+          when ${toLikeClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium like '%mail%' then 'email'
-+          when ${toLikeClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium like '%shop%' then concat(prefix, 'Shopping')
-+          when ${toLikeClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium like '%video%' then concat(prefix, 'Video')
++          when ${toPostgresLikeClause('referrer_domain', EMAIL_DOMAINS)} or utm_medium like '%mail%' then 'email'
++          when ${toPostgresLikeClause('referrer_domain', SHOPPING_DOMAINS)} or utm_medium like '%shop%' then concat(prefix, 'Shopping')
++          when ${toPostgresLikeClause('referrer_domain', VIDEO_DOMAINS)} or utm_medium like '%video%' then concat(prefix, 'Video')
 +          when referrer_domain != iif(hostname like 'www.%', substr(hostname, 5), hostname) and referrer_domain != '' then 'referral'
-           else 'Unknown' end AS "name",
+           else 'unknown' end AS "name",
          value
        from revenue_prefix)
-@@ -446,6 +446,6 @@ function toClickHouseStringArray(arr: string[]): string {
-   return arr.map(p => `'${p.replace(/'/g, "\\'")}'`).join(', ');
+@@ -450,5 +457,5 @@ function toClickHouseStringArray(arr: string[]): string {
  }
  
--function toPostgresLikeClause(column: string, arr: string[]) {
+ function toPostgresLikeClause(column: string, arr: string[]) {
 -  return arr.map(val => `${column} ilike '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
-+function toLikeClause(column: string, arr: string[]) {
 +  return arr.map(val => `${column} like '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
  }
-diff --git a/src/queries/sql/reports/getRevenueSessions.ts b/src/queries/sql/reports/getRevenueSessions.ts
-index 3f30a79a..6d5993e3 100644
---- a/src/queries/sql/reports/getRevenueSessions.ts
-+++ b/src/queries/sql/reports/getRevenueSessions.ts
-@@ -15,7 +15,7 @@ export async function getRevenueSessions(
+diff --git a/src/queries/sql/revenue/getRevenueSessions.ts b/src/queries/sql/revenue/getRevenueSessions.ts
+index 98091e5d..0712029f 100644
+--- a/src/queries/sql/revenue/getRevenueSessions.ts
++++ b/src/queries/sql/revenue/getRevenueSessions.ts
+@@ -17,7 +17,7 @@ export async function getRevenueSessions(
  }
  
  async function relationalQuery(websiteId: string, currency: string, filters: QueryFilters) {
@@ -764,7 +1697,7 @@ index 3f30a79a..6d5993e3 100644
    const { search } = filters;
    const { filterQuery, dateQuery, cohortQuery, queryParams } = parseFilters({
      ...filters,
-@@ -25,10 +25,10 @@ async function relationalQuery(websiteId: string, currency: string, filters: Que
+@@ -27,10 +27,10 @@ async function relationalQuery(websiteId: string, currency: string, filters: Que
    });
  
    const searchQuery = search
@@ -779,7 +1712,7 @@ index 3f30a79a..6d5993e3 100644
      : '';
  
    return pagedRawQuery(
-@@ -45,12 +45,12 @@ async function relationalQuery(websiteId: string, currency: string, filters: Que
+@@ -47,12 +47,12 @@ async function relationalQuery(websiteId: string, currency: string, filters: Que
        session.country,
        session.region,
        session.city,
@@ -795,14 +1728,34 @@ index 3f30a79a..6d5993e3 100644
      from website_event
      ${cohortQuery}
      join session
-diff --git a/src/queries/sql/sessions/getSessionActivity.ts b/src/queries/sql/sessions/getSessionActivity.ts
-index 1ac7e6ff..63849ed3 100644
---- a/src/queries/sql/sessions/getSessionActivity.ts
-+++ b/src/queries/sql/sessions/getSessionActivity.ts
-@@ -15,13 +15,13 @@ export async function getSessionActivity(
+diff --git a/src/queries/sql/sessions/getLinkedSessionIds.ts b/src/queries/sql/sessions/getLinkedSessionIds.ts
+index 58f67651..18b9fcaa 100644
+--- a/src/queries/sql/sessions/getLinkedSessionIds.ts
++++ b/src/queries/sql/sessions/getLinkedSessionIds.ts
+@@ -14,13 +14,13 @@ export async function getLinkedSessionIds(
  }
  
- async function relationalQuery(websiteId: string, sessionId: string, filters: QueryFilters) {
+ async function relationalQuery(websiteId: string, distinctId: string) {
+-  const { rawQuery } = prisma;
++  const { rawQuery, getIsoDateSQL } = prisma;
+ 
+   return rawQuery(
+     `
+     select
+       session_id as "sessionId",
+-      min(created_at) as "createdAt"
++      ${getIsoDateSQL('min(created_at)')} as "createdAt"
+     from session_link
+     where website_id = {{websiteId::uuid}}
+       and distinct_id = {{distinctId}}
+diff --git a/src/queries/sql/sessions/getSessionActivity.ts b/src/queries/sql/sessions/getSessionActivity.ts
+index 03e1874b..cd9f22e4 100644
+--- a/src/queries/sql/sessions/getSessionActivity.ts
++++ b/src/queries/sql/sessions/getSessionActivity.ts
+@@ -16,13 +16,13 @@ export async function getSessionActivity(
+ }
+ 
+ async function relationalQuery(websiteId: string, sessionIds: string[], filters: QueryFilters) {
 -  const { rawQuery } = prisma;
 +  const { rawQuery, getIsoDateSQL } = prisma;
    const { startDate, endDate } = filters;
@@ -815,11 +1768,20 @@ index 1ac7e6ff..63849ed3 100644
        url_path as "urlPath",
        url_query as "urlQuery",
        referrer_domain as "referrerDomain",
+@@ -38,7 +38,7 @@ async function relationalQuery(websiteId: string, sessionIds: string[], filters:
+                 and d.created_at between {{startDate}} and {{endDate}}) AS "hasData"
+     from website_event e
+     where website_id = {{websiteId::uuid}}
+-      and session_id = any({{sessionIds}}::uuid[])
++      and session_id in ({{sessionIds}})
+       and event_type != ${EVENT_TYPE.performance}
+       and created_at between {{startDate}} and {{endDate}}
+     order by created_at desc
 diff --git a/src/queries/sql/sessions/getSessionData.ts b/src/queries/sql/sessions/getSessionData.ts
-index 8f1e4933..e941d7c2 100644
+index cac32661..49d68bb9 100644
 --- a/src/queries/sql/sessions/getSessionData.ts
 +++ b/src/queries/sql/sessions/getSessionData.ts
-@@ -12,7 +12,7 @@ export async function getSessionData(...args: [websiteId: string, sessionId: str
+@@ -15,7 +15,7 @@ export async function getSessionData(
  }
  
  async function relationalQuery(websiteId: string, sessionId: string) {
@@ -828,7 +1790,7 @@ index 8f1e4933..e941d7c2 100644
  
    return rawQuery(
      `
-@@ -23,8 +23,8 @@ async function relationalQuery(websiteId: string, sessionId: string) {
+@@ -26,8 +26,8 @@ async function relationalQuery(websiteId: string, sessionId: string) {
          data_type as "dataType",
          replace(string_value, '.0000', '') as "stringValue",
          number_value as "numberValue",
@@ -839,11 +1801,134 @@ index 8f1e4933..e941d7c2 100644
      from session_data
      where website_id = {{websiteId::uuid}}
        and session_id = {{sessionId::uuid}}
+diff --git a/src/queries/sql/sessions/getSessionDataArraySeries.ts b/src/queries/sql/sessions/getSessionDataArraySeries.ts
+index 840d6b46..f440db72 100644
+--- a/src/queries/sql/sessions/getSessionDataArraySeries.ts
++++ b/src/queries/sql/sessions/getSessionDataArraySeries.ts
+@@ -51,7 +51,7 @@ async function relationalQuery(
+     join session_data
+       on session_data.session_id = website_event.session_id
+         and session_data.website_id = website_event.website_id
+-    cross join lateral jsonb_array_elements_text(coalesce(session_data.string_value, '[]')::jsonb) as array_item(value)
++    cross join json_each(iif(json_valid(session_data.string_value), session_data.string_value, '[]')) as array_item
+     where website_event.website_id = {{websiteId::uuid}}
+       and website_event.created_at between {{startDate}} and {{endDate}}
+       and website_event.event_type != ${EVENT_TYPE.performance}
+diff --git a/src/queries/sql/sessions/getSessionDataNumericStats.ts b/src/queries/sql/sessions/getSessionDataNumericStats.ts
+index c7dfdad2..9c20b793 100644
+--- a/src/queries/sql/sessions/getSessionDataNumericStats.ts
++++ b/src/queries/sql/sessions/getSessionDataNumericStats.ts
+@@ -55,7 +55,7 @@ async function relationalQuery(
+     select
+       coalesce(sum(cast(session_data.number_value as decimal)), 0) as "total",
+       coalesce(avg(cast(session_data.number_value as decimal)), 0) as "average",
+-      coalesce(percentile_cont(0.5) within group (order by session_data.number_value), 0) as "median",
++      coalesce(percentile_cont(session_data.number_value, 0.5), 0) as "median",
+       coalesce(max(session_data.number_value), 0) as "max",
+       coalesce(min(session_data.number_value), 0) as "min"
+     from session_data
+diff --git a/src/queries/sql/sessions/getSessionDataPivot.ts b/src/queries/sql/sessions/getSessionDataPivot.ts
+index f8e313ba..239655b2 100644
+--- a/src/queries/sql/sessions/getSessionDataPivot.ts
++++ b/src/queries/sql/sessions/getSessionDataPivot.ts
+@@ -27,7 +27,8 @@ async function relationalQuery(
+   propertyFilters: PropertyFilter[] = [],
+ ) {
+   const { timezone = 'utc' } = filters;
+-  const { pagedRawQuery, parseFilters, getPropertyFilterQuery, getDateStringSQL } = prisma;
++  const { pagedRawQuery, parseFilters, getPropertyFilterQuery, getDateStringSQL, getIsoDateSQL } =
++    prisma;
+ 
+   const { filterQuery, cohortQuery, joinSessionQuery, queryParams } = parseFilters({
+     ...filters,
+@@ -40,7 +41,7 @@ async function relationalQuery(
+     timezone,
+   );
+ 
+-  return pagedRawQuery(
++  const result = await pagedRawQuery(
+     `
+     with filtered_sessions as (
+       select distinct website_event.session_id
+@@ -94,9 +95,9 @@ async function relationalQuery(
+     select
+       latest_session_properties.session_id as "sessionId",
+       coalesce(max(latest_session_properties.distinct_id), '') as "distinctId",
+-      max(latest_session_properties.created_at) as "createdAt",
+-      array_agg(latest_session_properties.data_key order by latest_session_properties.data_key asc) as "propertyKeys",
+-      array_agg(
++      ${getIsoDateSQL('max(latest_session_properties.created_at)')} as "createdAt",
++      json_group_array(latest_session_properties.data_key order by latest_session_properties.data_key asc) as "propertyKeys",
++      json_group_array(
+         coalesce(
+           case when latest_session_properties.data_type = 1 then latest_session_properties.string_value end,
+           case when latest_session_properties.data_type = 2 then cast(latest_session_properties.number_value as varchar) end,
+@@ -117,6 +118,8 @@ async function relationalQuery(
+     filters,
+     FUNCTION_NAME,
+   );
++
++  return { ...result, data: result.data.map(parsePivotRow) };
+ }
+ 
+ async function clickhouseQuery(
+@@ -202,3 +205,12 @@ async function clickhouseQuery(
+     FUNCTION_NAME,
+   );
+ }
++
++function parsePivotRow(row: any) {
++  return {
++    ...row,
++    propertyKeys: typeof row.propertyKeys === 'string' ? JSON.parse(row.propertyKeys) : row.propertyKeys,
++    propertyValues:
++      typeof row.propertyValues === 'string' ? JSON.parse(row.propertyValues) : row.propertyValues,
++  };
++}
+diff --git a/src/queries/sql/sessions/getSessionDataValues.ts b/src/queries/sql/sessions/getSessionDataValues.ts
+index f3d9bf48..ee78df02 100644
+--- a/src/queries/sql/sessions/getSessionDataValues.ts
++++ b/src/queries/sql/sessions/getSessionDataValues.ts
+@@ -38,7 +38,7 @@ async function relationalQuery(
+       join session_data
+           on session_data.session_id = website_event.session_id
+             and session_data.website_id = website_event.website_id
+-      cross join lateral jsonb_array_elements_text(coalesce(session_data.string_value, '[]')::jsonb) as array_item(value)
++      cross join json_each(iif(json_valid(session_data.string_value), session_data.string_value, '[]')) as array_item
+       where website_event.website_id = {{websiteId::uuid}}
+         and website_event.created_at between {{startDate}} and {{endDate}}
+         and website_event.event_type != ${EVENT_TYPE.performance}
+diff --git a/src/queries/sql/sessions/getSessionExpandedMetrics.ts b/src/queries/sql/sessions/getSessionExpandedMetrics.ts
+index 1c6b9403..ff3db2e9 100644
+--- a/src/queries/sql/sessions/getSessionExpandedMetrics.ts
++++ b/src/queries/sql/sessions/getSessionExpandedMetrics.ts
+@@ -56,7 +56,7 @@ async function relationalQuery(
+   const includeCountry = column === 'city' || column === 'region';
+ 
+   if (type === 'language') {
+-    column = `lower(left(${type}, 2))`;
++    column = `lower(substr(${type}, 1, 2))`;
+   }
+   const bounceQuery = needsBounceEvents
+     ? `sum(case when t.c = 1 and t.has_custom_event = 0 then 1 else 0 end) as "bounces",`
+diff --git a/src/queries/sql/sessions/getSessionMetrics.ts b/src/queries/sql/sessions/getSessionMetrics.ts
+index 2a5716bc..55bce52b 100644
+--- a/src/queries/sql/sessions/getSessionMetrics.ts
++++ b/src/queries/sql/sessions/getSessionMetrics.ts
+@@ -42,7 +42,7 @@ async function relationalQuery(
+   const includeCountry = column === 'city' || column === 'region';
+ 
+   if (type === 'language') {
+-    column = `lower(left(${type}, 2))`;
++    column = `lower(substr(${type}, 1, 2))`;
+   }
+ 
+   return rawQuery(
 diff --git a/src/queries/sql/sessions/getWebsiteSession.ts b/src/queries/sql/sessions/getWebsiteSession.ts
-index 3c160871..48626e24 100644
+index d99f50e5..bcce8029 100644
 --- a/src/queries/sql/sessions/getWebsiteSession.ts
 +++ b/src/queries/sql/sessions/getWebsiteSession.ts
-@@ -12,7 +12,7 @@ export async function getWebsiteSession(...args: [websiteId: string, sessionId:
+@@ -13,7 +13,7 @@ export async function getWebsiteSession(...args: [websiteId: string, sessionId:
  }
  
  async function relationalQuery(websiteId: string, sessionId: string) {
@@ -852,10 +1937,14 @@ index 3c160871..48626e24 100644
  
    return rawQuery(
      `
-@@ -27,8 +27,8 @@ async function relationalQuery(websiteId: string, sessionId: string) {
-       country,
-       region,
-       city,
+@@ -35,11 +35,11 @@ async function relationalQuery(websiteId: string, sessionId: string) {
+          and first_event.event_type != ${EVENT_TYPE.performance}
+          and first_event.referrer_domain is not null
+          and first_event.referrer_domain != ''
+-         and first_event.referrer_domain != regexp_replace(first_event.hostname, '^www.', '')
++         and first_event.referrer_domain != iif(first_event.hostname like 'www.%', substr(first_event.hostname, 5), first_event.hostname)
+        order by first_event.created_at, first_event.event_id
+        limit 1) as "referrerDomain",
 -      min(min_time) as "firstAt",
 -      max(max_time) as "lastAt",
 +      ${getIsoDateSQL('min(min_time)')} as "firstAt",
@@ -864,10 +1953,10 @@ index 3c160871..48626e24 100644
        sum(views) as views,
        sum(events) as events,
 diff --git a/src/queries/sql/sessions/getWebsiteSessions.ts b/src/queries/sql/sessions/getWebsiteSessions.ts
-index 8efea80d..c09bca8b 100644
+index db6f6b63..1bcc0fc7 100644
 --- a/src/queries/sql/sessions/getWebsiteSessions.ts
 +++ b/src/queries/sql/sessions/getWebsiteSessions.ts
-@@ -14,7 +14,7 @@ export async function getWebsiteSessions(...args: [websiteId: string, filters: Q
+@@ -19,7 +19,7 @@ export async function getWebsiteSessions(
  }
  
  async function relationalQuery(websiteId: string, filters: QueryFilters) {
@@ -876,7 +1965,7 @@ index 8efea80d..c09bca8b 100644
    const { search } = filters;
    const { filterQuery, dateQuery, cohortQuery, queryParams } = parseFilters({
      ...filters,
-@@ -23,11 +23,11 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
+@@ -28,11 +28,11 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
    });
  
    const searchQuery = search
@@ -893,7 +1982,7 @@ index 8efea80d..c09bca8b 100644
      : '';
  
    return pagedRawQuery(
-@@ -44,12 +44,12 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
+@@ -49,12 +49,12 @@ async function relationalQuery(websiteId: string, filters: QueryFilters) {
        session.country,
        session.region,
        session.city,
@@ -902,10 +1991,91 @@ index 8efea80d..c09bca8b 100644
 +      ${getIsoDateSQL('min(website_event.created_at)')} as "firstAt",
 +      ${getIsoDateSQL('max(website_event.created_at)')} as "lastAt",
        count(distinct website_event.visit_id) as "visits",
-       sum(case when website_event.event_type = 1 then 1 else 0 end) as "views",
-       sum(case when website_event.event_type = 2 then 1 else 0 end) as "events",
+       sum(case when website_event.event_type = ${EVENT_TYPE.pageView} then 1 else 0 end) as "views",
+       sum(case when website_event.event_type = ${EVENT_TYPE.customEvent} then 1 else 0 end) as "events",
 -      max(website_event.created_at) as "createdAt"
 +      ${getIsoDateSQL('max(website_event.created_at)')} as "createdAt"
      from website_event 
      ${cohortQuery}
      join session on session.session_id = website_event.session_id
+diff --git a/src/queries/sql/sessions/saveSessionData.ts b/src/queries/sql/sessions/saveSessionData.ts
+index 61ad0e3a..400f1873 100644
+--- a/src/queries/sql/sessions/saveSessionData.ts
++++ b/src/queries/sql/sessions/saveSessionData.ts
+@@ -86,7 +86,7 @@ export async function relationalQuery({
+         {{dateValue}},
+         {{dataType}},
+         {{distinctId}},
+-        coalesce({{createdAt}}, now())
++        coalesce({{createdAt}}, unixepoch() * 1000)
+       )
+       on conflict (session_id, data_key)
+       do update set
+diff --git a/src/queries/sql/sessions/tryClaimAnonymousSession.ts b/src/queries/sql/sessions/tryClaimAnonymousSession.ts
+index a4c4387d..598fccce 100644
+--- a/src/queries/sql/sessions/tryClaimAnonymousSession.ts
++++ b/src/queries/sql/sessions/tryClaimAnonymousSession.ts
+@@ -3,7 +3,7 @@ import { FIELD_LENGTH } from '@/lib/constants';
+ import { CLICKHOUSE, PRISMA, runQuery } from '@/lib/db';
+ import { truncateString } from '@/lib/format';
+ import kafka from '@/lib/kafka';
+-import prisma, { getSchema } from '@/lib/prisma';
++import prisma from '@/lib/prisma';
+ import redis from '@/lib/redis';
+ 
+ const FUNCTION_NAME = 'tryClaimAnonymousSession';
+@@ -24,30 +24,17 @@ async function relationalQuery({
+   const { transaction } = prisma;
+   const truncatedDistinctId = truncateString(distinctId, FIELD_LENGTH.distinctId);
+ 
+-  // We use an interactive transaction to achieve true atomicity on PostgreSQL.
+-  // The transaction allows us to lock the session logic using a session-specific
+-  // advisory lock, check both tables, and conditionally insert without TOCTOU races.
++  // We use an interactive transaction to achieve atomicity. SQLite serializes
++  // write transactions, so no advisory lock is needed.
+   return transaction(async (tx: any) => {
+-    // FIX: Set search_path inside the interactive transaction if a custom schema is configured.
+-    const schema = getSchema();
+-    if (schema) {
+-      await tx.$executeRawUnsafe(`SET search_path TO "${schema}";`);
+-    }
+-
+-    // 1. Acquire a transaction-level advisory lock based on the session ID.
+-    // This serializes all concurrent claims for this specific session.
+-    await tx.$executeRawUnsafe(
+-      `select pg_advisory_xact_lock(('x' || substr(replace($1, '-', ''), 1, 16))::bit(64)::bigint)`,
+-      sessionId,
+-    );
+ 
+     // 2. Check session_link (the primary source of truth).
+     const existingLinks: any[] = await tx.$queryRawUnsafe(
+       `
+       select distinct_id as "distinctId"
+       from session_link
+-      where website_id = $1::uuid
+-        and session_id = $2::uuid
++      where website_id = ?
++        and session_id = ?
+       `,
+       websiteId,
+       sessionId,
+@@ -58,8 +45,8 @@ async function relationalQuery({
+       `
+       select distinct_id as "distinctId"
+       from session
+-      where website_id = $1::uuid
+-        and session_id = $2::uuid
++      where website_id = ?
++        and session_id = ?
+       `,
+       websiteId,
+       sessionId,
+@@ -80,7 +67,7 @@ async function relationalQuery({
+       await tx.$executeRawUnsafe(
+         `
+         insert into session_link (website_id, session_id, distinct_id, created_at)
+-        values ($1::uuid, $2::uuid, $3, $4)
++        values (?, ?, ?, ?)
+         on conflict (website_id, distinct_id, session_id) do nothing
+         `,
+         websiteId,
