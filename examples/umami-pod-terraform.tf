@@ -114,7 +114,7 @@ resource "kubectl_manifest" "umami_app" {
             fsGroup: 1000
           containers:
             - name: umami
-              image: ghcr.io/maxime-j/umami-sqlite:latest
+              image: ghcr.io/eikaramba/umami-sqlite:latest
               env:
                 - name: DATABASE_URL
                   value: "file:/db/umami.db"

@@ -9,7 +9,7 @@ metadata:
 spec:
   containers:
   - name: app
-    image: ghcr.io/maxime-j/umami-sqlite:latest
+    image: ghcr.io/eikaramba/umami-sqlite:latest
     ports:
     - containerPort: 3000
     # not exposed by default, with podman you can at your preference:
