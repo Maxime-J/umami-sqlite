@@ -10,25 +10,46 @@ datasource db {
 }
 
 model User {
-  id          String    @unique @map("user_id")
-  username    String    @unique
-  password    String
-  role        String    @map("role")
-  logoUrl     String?   @map("logo_url")
-  displayName String?   @map("display_name")
-  createdAt   DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
-  updatedAt   DateTime? @updatedAt @map("updated_at")
-  deletedAt   DateTime? @map("deleted_at")
+  id                String    @unique @map("user_id")
+  username          String    @unique
+  password          String
+  role              String    @map("role")
+  logoUrl           String?   @map("logo_url")
+  displayName       String?   @map("display_name")
+  twoFactorRequired Boolean   @default(false) @map("two_factor_required")
+  createdAt         DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+  updatedAt         DateTime? @updatedAt @map("updated_at")
+  deletedAt         DateTime? @map("deleted_at")
 
-  websites  Website[]  @relation("user")
-  createdBy Website[]  @relation("createUser")
-  links     Link[]     @relation("user")
-  pixels    Pixel[]    @relation("user")
-  teams     TeamUser[]
-  reports   Report[]
-  boards    Board[]    @relation("user")
+  websites             Website[]             @relation("user")
+  createdBy            Website[]             @relation("createUser")
+  links                Link[]                @relation("user")
+  pixels               Pixel[]               @relation("user")
+  teams                TeamUser[]
+  reports              Report[]
+  boards               Board[]               @relation("user")
+  twoFactorAuth        TwoFactorAuth?
+  twoFactorBackupCodes TwoFactorBackupCode[]
+  twoFactorOtpUseds    TwoFactorOtpUsed[]
+  twoFactorRateLimit   TwoFactorRateLimit?
+  apiKeys              ApiKey[]
 
   @@map("user")
+}
+
+model ApiKey {
+  id         String    @unique @map("api_key_id")
+  userId     String    @map("user_id")
+  name       String
+  keyHash    String    @unique @map("key_hash")
+  keyPrefix  String    @map("key_prefix")
+  lastUsedAt DateTime? @map("last_used_at")
+  createdAt  DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("api_key")
 }
 
 model Session {
@@ -63,6 +84,17 @@ model Session {
   @@map("session")
 }
 
+model SessionLink {
+  websiteId  String    @map("website_id")
+  sessionId  String    @map("session_id")
+  distinctId String    @map("distinct_id")
+  createdAt  DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+
+  @@unique([websiteId, distinctId, sessionId])
+  @@index([websiteId, sessionId])
+  @@map("session_link")
+}
+
 model Website {
   id        String    @unique @map("website_id")
   name      String
@@ -75,12 +107,13 @@ model Website {
   updatedAt DateTime? @updatedAt @map("updated_at")
   deletedAt DateTime? @map("deleted_at")
 
-  replayEnabled Boolean @default(false) @map("replay_enabled")
-  replayConfig  Json?   @map("replay_config")
+  recorderEnabled Boolean @default(false) @map("recorder_enabled")
+  replayConfig    Json?   @map("replay_config")
 
   user                User?                @relation("user", fields: [userId], references: [id])
   createUser          User?                @relation("createUser", fields: [createdBy], references: [id])
   team                Team?                @relation(fields: [teamId], references: [id])
+  annotations         Annotation[]
   eventData           EventData[]
   reports             Report[]
   revenue             Revenue[]
@@ -88,6 +121,7 @@ model Website {
   sessionData         SessionData[]
   sessionReplays      SessionReplay[]
   sessionReplaysSaved SessionReplaySaved[]
+  heatmapEvents       HeatmapEvent[]
 
   @@index([userId])
   @@index([teamId])
@@ -186,6 +220,7 @@ model SessionData {
   website Website @relation(fields: [websiteId], references: [id])
   session Session @relation(fields: [sessionId], references: [id])
 
+  @@unique([sessionId, dataKey])
   @@index([createdAt])
   @@index([websiteId])
   @@index([sessionId])
@@ -195,13 +230,14 @@ model SessionData {
 }
 
 model Team {
-  id         String    @unique @map("team_id")
-  name       String
-  accessCode String?   @unique @map("access_code")
-  logoUrl    String?   @map("logo_url")
-  createdAt  DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
-  updatedAt  DateTime? @updatedAt @map("updated_at")
-  deletedAt  DateTime? @map("deleted_at")
+  id                String    @unique @map("team_id")
+  name              String
+  accessCode        String?   @unique @map("access_code")
+  logoUrl           String?   @map("logo_url")
+  twoFactorRequired Boolean   @default(false) @map("two_factor_required")
+  createdAt         DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+  updatedAt         DateTime? @updatedAt @map("updated_at")
+  deletedAt         DateTime? @map("deleted_at")
 
   websites Website[]
   members  TeamUser[]
@@ -247,6 +283,22 @@ model Report {
   @@index([type])
   @@index([name])
   @@map("report")
+}
+
+model Annotation {
+  id        String    @unique @map("annotation_id")
+  websiteId String    @map("website_id")
+  userId    String?   @map("user_id")
+  date      DateTime
+  allDay    Boolean   @default(true) @map("all_day")
+  note      String
+  createdAt DateTime? @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+  updatedAt DateTime? @updatedAt @map("updated_at")
+
+  website Website @relation(fields: [websiteId], references: [id])
+
+  @@index([websiteId, date])
+  @@map("annotation")
 }
 
 model Segment {
@@ -396,4 +448,134 @@ model SessionReplaySaved {
   @@index([visitId])
   @@index([websiteId, createdAt])
   @@map("session_replay_saved")
+}
+
+model HeatmapEvent {
+  id        String   @unique @map("heatmap_event_id")
+  websiteId String   @map("website_id")
+  sessionId String   @map("session_id")
+  visitId   String   @map("visit_id")
+  urlPath   String   @map("url_path")
+  eventType Int      @map("event_type")
+  x         Int?
+  y         Int?
+  pageX     Int?     @map("page_x")
+  pageY     Int?     @map("page_y")
+  pageW     Int?     @map("page_w")
+  viewportW Int?     @map("viewport_w")
+  viewportH Int?     @map("viewport_h")
+  pageH     Int?     @map("page_h")
+  scrollPct Int?     @map("scroll_pct")
+  createdAt DateTime @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+
+  website Website @relation(fields: [websiteId], references: [id])
+
+  @@index([websiteId])
+  @@index([visitId])
+  @@index([websiteId, createdAt])
+  @@index([websiteId, urlPath, eventType, createdAt])
+  @@map("heatmap_event")
+}
+
+model TwoFactorAuth {
+  id        String   @unique @default(cuid())
+  userId    String   @unique @map("user_id")
+  secret    String
+  isEnabled Boolean  @default(false) @map("is_enabled")
+  createdAt DateTime @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("two_factor_auth")
+}
+
+model TwoFactorBackupCode {
+  id        String   @unique @default(cuid())
+  userId    String   @map("user_id")
+  codeHash  String   @map("code_hash")
+  used      Boolean  @default(false)
+  createdAt DateTime @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("two_factor_backup_code")
+}
+
+model TwoFactorOtpUsed {
+  id        String   @unique @default(cuid())
+  userId    String   @map("user_id")
+  otp       String
+  expiresAt DateTime @map("expires_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, otp])
+  @@map("two_factor_otp_used")
+}
+
+model TwoFactorRateLimit {
+  id          String    @unique @default(cuid())
+  userId      String    @unique @map("user_id")
+  attempts    Int       @default(0)
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("two_factor_rate_limit")
+}
+
+model AppSetting {
+  key   String @unique
+  value String
+
+  @@map("app_setting")
+}
+
+model ErrorIssue {
+  id              String    @unique @map("issue_id")
+  websiteId       String    @map("website_id")
+  fingerprint     String
+  groupingVersion Int       @default(1) @map("grouping_version")
+  title           String
+  status          String    @default("unresolved")
+  resolvedAt      DateTime? @map("resolved_at")
+  createdAt       DateTime  @default(dbgenerated("unixepoch() * 1000")) @map("created_at")
+
+  @@unique([websiteId, groupingVersion, fingerprint])
+  @@index([websiteId, status])
+  @@map("error_issue")
+}
+
+model ErrorEvent {
+  websiteId   String   @map("website_id")
+  id          String   @map("event_id")
+  issueId     String   @map("issue_id")
+  sessionId   String   @map("session_id")
+  visitId     String   @map("visit_id")
+  createdAt   DateTime @map("created_at")
+  receivedAt  DateTime @default(dbgenerated("unixepoch() * 1000")) @map("received_at")
+  name        String
+  message     String
+  stack       String
+  frames      Json
+  tags        Json
+  handled     Boolean
+  urlPath     String   @map("url_path")
+  release     String
+  environment String
+  browser     String
+  os          String
+  device      String
+
+  @@unique([websiteId, id])
+  @@index([websiteId, createdAt])
+  @@index([websiteId, issueId, createdAt])
+  @@map("error_event")
+}
+
+model ErrorRateLimit {
+  websiteId String   @unique @map("website_id")
+  bucket    DateTime
+  count     Int
+
+  @@map("error_rate_limit")
 }
