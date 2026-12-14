@@ -1,5 +1,5 @@
 # SQLite version of [Umami](https://github.com/umami-software/umami)
-Docker image available on `ghcr.io/maxime-j/umami-sqlite:latest`\
+Docker image available on `ghcr.io/eikaramba/umami-sqlite:latest`\
 Full sources in releases, this repository only holds the changes made to Umami.
 
 ## Configuration
